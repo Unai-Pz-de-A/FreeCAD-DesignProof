@@ -53,7 +53,8 @@ def default_range(value, unit="mm", pct=30):
     else:
         low, high = size * (1 - pct / 100.0), size * (1 + pct / 100.0)
 
-    low, high = round(low, 4), round(high, 4)
+    # Cifras significativas, no decimales: hay cotas de millonesimas de mm
+    low, high = float(f"{low:.6g}"), float(f"{high:.6g}")
     return (low, high) if value > 0 else (-high, -low)
 
 

@@ -18,8 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Spreadsheet aliases are now detected and varied, as the README stated.
 - A loose sketch or plane at the end of the tree no longer makes every variation fail. All final parts are checked, not just the last object.
 - Parts that collapse to zero volume are reported as FAIL.
-- Each variation starts from the original geometry, so a failure no longer affects the following ones. Edge references lost in a failure are also restored.
+- Each variation starts from the original geometry, so a failure no longer affects the following ones. Each variation is undone as a FreeCAD transaction, which also restores edge references lost in a failure.
 - Fillets and chamfers could fail because FreeCAD 1.1 renames edges in the first recomputes of a model, not because of the dimension being tested.
+- In files with a CAM job or groups, the stock or the group was measured instead of the part.
+- Drawing, CAM and FEM errors no longer count as failures of the model.
+- Dimensions of less than 0.0001 mm could stop the analysis with an error.
 - Failed variations no longer show the volume of a previous shape.
 - The WARNING status (invalid final shape) could never be reported.
 - Max Depth now measures the longest dependency chain.
@@ -32,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Parameters from Groove, Fillet, Chamfer, Hole, Draft and Thickness, the second length of Pad and Pocket, and `LengthRev` of Part extrusions.
+- Parameters from VarSets, PropertyBags, patterns and primitives of the Part and PartDesign workbenches.
+- Warning when the original model already contains features with errors.
+- Features that stop adding or removing material without any error are named in the results.
 - Limit of 10,000 variations per analysis.
 - Robustness Curve mode, after Nerenst et al. (2023): all parameters at once, from ±1% to ±80%.
 - Robust range of each parameter (OAT) and effect of each parameter on the success rate (other modes).

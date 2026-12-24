@@ -129,8 +129,15 @@ def _compute_summary(results):
                 feature_fail_count[feat_name] = 0
             feature_fail_count[feat_name] += 1
 
+    lost_features = {}
+    for r in results:
+        for name in r.lost_features:
+            lost_features[name] = lost_features.get(name, 0) + 1
+
     return {
         "total": total,
+        "pre_invalid": list(getattr(results, "pre_invalid", ())),
+        "lost_features": lost_features,
         "passed": passed,
         "warnings": warnings,
         "failed": failed,
@@ -150,8 +157,7 @@ def generate_csv(results, params_map, output_path):
     """
     Genera un archivo CSV con los resultados detallados.
 
-    Columnas: Index, Status, Volume, VolumeChange%, RecomputeTime,
-              FailedFeatures, [param_1], [param_2], ...
+    Una fila por variacion, con una columna por parametro al final.
     """
     if not results:
         return
@@ -165,7 +171,7 @@ def generate_csv(results, params_map, output_path):
         # Cabecera
         header = ["Index", "Status", "VariedParam", "SameTopology", "Volume_mm3",
                   "VolumeChange_pct", "RecomputeTime_s",
-                  "FailedFeatures", "ErrorMessage"]
+                  "LostFeatures", "FailedFeatures", "ErrorMessage"]
         # Anadir nombres de parametros como columnas
         for pid in param_ids:
             label = params_map[pid].label if pid in params_map else pid
@@ -186,6 +192,7 @@ def generate_csv(results, params_map, output_path):
                 "" if r.status == "FAIL" else round(r.volume, 2),
                 "" if r.status == "FAIL" else round(r.volume_change_pct, 2),
                 round(r.recompute_time, 4),
+                "; ".join(r.lost_features),
                 failed_str,
                 r.error_message,
             ]
@@ -206,6 +213,12 @@ def generate_summary_text(summary, metrics=None):
     if summary["total"] == 0:
         lines.append("  No variations were tested.")
         return "\n".join(lines)
+
+    if summary["pre_invalid"]:
+        lines.append("  WARNING: these features already failed in the original")
+        lines.append("  model. Repair them first, the results are not reliable:")
+        lines.append(f"    {', '.join(summary['pre_invalid'])}")
+        lines.append("")
 
     # Tasa de exito
     rate = summary["success_rate"]
@@ -243,6 +256,12 @@ def generate_summary_text(summary, metrics=None):
         lines.append("  Parameters with most effect on the success rate:")
         for pid, effect in effects[:5]:
             lines.append(f"    {pid:25s} {effect:.1f} points")
+        lines.append("")
+
+    if summary["lost_features"]:
+        lines.append("  Features that stop changing the part without any error:")
+        for name, count in summary["lost_features"].items():
+            lines.append(f"    {name:25s} {count:4d} variations")
         lines.append("")
 
     # Features mas problematicos

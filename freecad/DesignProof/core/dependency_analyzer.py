@@ -32,7 +32,9 @@ import FreeCAD as App
 import math
 from collections import deque, defaultdict
 
-from .recompute_tester import count_topology, find_result_objects
+from .recompute_tester import (
+    auxiliary_objects, count_topology, find_result_objects,
+)
 
 
 # Ejes y planos que FreeCAD crea solo en cada Body o Part. No son
@@ -89,7 +91,8 @@ class DependencyGraph:
 def build_graph(doc=None):
     """
     Construye el grafo de dependencias desde un documento FreeCAD.
-    Usa obj.OutList (dependencias). Excluye los objetos de origen.
+    Usa obj.OutList (dependencias). Excluye los objetos de origen y los que
+    no son parte del modelo (planos, CAM y FEM).
     """
     if doc is None:
         doc = App.ActiveDocument
@@ -97,9 +100,10 @@ def build_graph(doc=None):
         raise RuntimeError("No hay documento activo")
 
     graph = DependencyGraph()
+    auxiliary = auxiliary_objects(doc)
 
     for obj in doc.Objects:
-        if obj.TypeId in ORIGIN_TYPES:
+        if obj.TypeId in ORIGIN_TYPES or obj.Name in auxiliary:
             continue
         graph.add_node(obj.Name, obj.TypeId, obj.Label)
 
@@ -367,11 +371,15 @@ def geometry_metrics(doc):
 
 def under_constrained_sketches(doc):
     """Dict {nombre: grados de libertad} de los sketches sin restringir."""
-    return {
-        obj.Name: obj.DoF for obj in doc.Objects
-        if obj.TypeId == "Sketcher::SketchObject"
-        and obj.GeometryCount and not obj.FullyConstrained
-    }
+    loose = {}
+    for obj in doc.Objects:
+        if obj.TypeId != "Sketcher::SketchObject" or not obj.GeometryCount:
+            continue
+        if not obj.FullyConstrained and obj.DoF == 0:
+            obj.solve()  # Recien abierto: FreeCAD aun no los ha calculado
+        if not obj.FullyConstrained:
+            loose[obj.Name] = obj.DoF
+    return loose
 
 
 def sketch_metrics(doc):

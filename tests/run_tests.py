@@ -301,6 +301,22 @@ class ModelTest(unittest.TestCase):
         self.assertAlmostEqual(back.volume, self.body.Shape.Volume, 4)
         self.assertAlmostEqual(wide.volume - back.volume, 6 * 10 * 5, 4)
 
+    def test_external_geometry_recovers(self):
+        pad = self.box()
+        self.feature("Fillet", Base=(pad, ["Edge1"]), Radius=4)
+        self.doc.recompute()
+        hole = self.body.newObject("Sketcher::SketchObject", "Hole")
+        hole.addExternal("Fillet", "Edge1")
+        hole.addGeometry(Part.Circle(V(15, 5, 0), V(0, 0, 1), 2), False)
+        self.feature("Pocket", Profile=hole, Type="ThroughAll", Midplane=True)
+        self.doc.recompute()
+        pid = f"Sketch.{self.width}"
+        results = self.run_values(pid, 26, 3, 0, 26)
+        self.assertNotEqual(results[2].status, "PASS")
+        self.assertEqual(results[0].status, "PASS", results[0].failed_features)
+        self.assertEqual((results[3].status, round(results[3].volume, 3)),
+                         (results[0].status, round(results[0].volume, 3)))
+
     def test_order_does_not_change_results(self):
         pad = self.box()
         self.feature("Fillet", Base=(pad, ["Edge1", "Edge5"]), Radius=4)
@@ -313,6 +329,93 @@ class ModelTest(unittest.TestCase):
         backward = run_on_copy(self.doc, variations[::-1], params)[::-1]
         self.assertEqual([(r.status, round(r.volume, 3)) for r in forward],
                          [(r.status, round(r.volume, 3)) for r in backward])
+
+    def test_repeated_spreadsheet_values_are_applied(self):
+        self.box()
+        sheet = self.doc.addObject("Spreadsheet::Sheet", "Sheet")
+        sheet.set("A1", "=5 mm")
+        sheet.setAlias("A1", "thickness")
+        self.doc.recompute()
+        self.doc.Pad.setExpression("Length", "Sheet.thickness")
+        self.doc.recompute()
+        results = self.run_values("Sheet.thickness", 6, 6, 7, 5)
+        self.assertEqual([r.status for r in results], ["PASS"] * 4)
+        self.assertEqual([round(r.volume) for r in results], [1200, 1200, 1400, 1000])
+
+    def test_varset(self):
+        self.box()
+        variables = self.doc.addObject("App::VarSet", "VarSet")
+        variables.addProperty("App::PropertyLength", "wall")
+        variables.addProperty("App::PropertyLength", "unused")
+        variables.addProperty("App::PropertyFloat", "ratio")
+        variables.wall, variables.unused, variables.ratio = 5, 3, 1
+        self.doc.Pad.setExpression("Length", "VarSet.wall * VarSet.ratio")
+        self.doc.recompute()
+        self.assertIn("VarSet.wall", self.params())
+        self.assertNotIn("VarSet.unused", self.params())
+        self.assertNotIn("Pad.Length", self.params())
+        for pid, value in (("VarSet.wall", 10), ("VarSet.ratio", 2)):
+            result, = self.run_values(pid, value)
+            self.assertEqual((result.status, round(result.volume)), ("PASS", 2000))
+
+    def test_primitives_and_tiny_values(self):
+        box = self.doc.addObject("Part::Box", "Box")
+        box.Length = 4
+        self.doc.recompute()
+        self.assertEqual({p for p in self.params() if p.startswith("Box")},
+                         {"Box.Length", "Box.Width", "Box.Height"})
+        result, = self.run_values("Box.Length", 8)
+        self.assertEqual((result.status, round(result.volume)), ("PASS", 800))
+        low, high = default_range(-3.6e-05)
+        self.assertLess(low, -3.6e-05)
+        self.assertGreater(high, -3.6e-05)
+
+    def test_cancel_while_preparing(self):
+        self.box()
+        testers = []
+
+        def on_start(tester):
+            testers.append(tester)
+            tester.on_prepare = lambda step: tester.cancel()
+
+        params = self.params()
+        nominal = {pid: p.value for pid, p in params.items()}
+        self.assertEqual(run_on_copy(self.doc, [nominal], params,
+                                     on_start=on_start), [])
+
+    def test_lost_feature(self):
+        self.box()
+        hole = self.body.newObject("Sketcher::SketchObject", "Hole")
+        hole.addGeometry(Part.Circle(V(15, 5, 0), V(0, 0, 1), 2), False)
+        hole.addConstraint(C('Radius', 0, 2))
+        x = hole.addConstraint(C('DistanceX', -1, 1, 0, 3, 15))
+        hole.addConstraint(C('DistanceY', -1, 1, 0, 3, 5))
+        self.feature("Pocket", Profile=hole, Type="ThroughAll", Midplane=True)
+        self.doc.recompute()
+        moved, lost = self.run_values(f"Hole.{x}", 10, 40)
+        self.assertEqual((moved.status, moved.lost_features), ("PASS", []))
+        self.assertEqual((lost.status, lost.lost_features), ("PASS", ["Pocket"]))
+        self.assertEqual(rg._compute_summary([moved, lost])["lost_features"],
+                         {"Pocket": 1})
+
+    def test_groups_and_drawings_are_not_the_part(self):
+        self.box()
+        self.doc.addObject("App::DocumentObjectGroup", "Group").addObject(self.body)
+        self.doc.addObject("TechDraw::DrawPage", "Page")
+        self.doc.recompute()
+        self.assertEqual(list(find_result_objects(self.doc)), ["Body"])
+        self.assertNotIn("Page", da.build_graph(self.doc).nodes)
+
+    def test_errors_in_the_original_are_reported(self):
+        pad = self.box()
+        self.feature("Fillet", Base=(pad, ["Edge1"]), Radius=50)
+        loose = self.doc.addObject("Part::Box", "Box")
+        self.doc.recompute()
+        results = self.run_values("Pad.Length", 6)
+        self.assertEqual(results.pre_invalid, ["Fillet"])
+        summary = rg._compute_summary(results)
+        self.assertIn("already failed", rg.generate_summary_text(summary))
+        self.assertIsNotNone(loose)
 
     def test_robustness_curve(self):
         pad = self.box()

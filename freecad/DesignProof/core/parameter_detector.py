@@ -5,7 +5,7 @@ Parameter Detector
 ==================
 Escanea un documento FreeCAD y detecta todos los parametros
 dimensionales modificables: constraints de sketches, longitudes
-de extrusion, y aliases de spreadsheets.
+de extrusion, aliases de spreadsheets y propiedades de VarSets.
 
 Uso dentro de FreeCAD:
     from parameter_detector import detect_parameters
@@ -13,7 +13,7 @@ Uso dentro de FreeCAD:
 
 Los parametros controlados por una expresion no se devuelven: FreeCAD
 recalcula su valor en cada recompute, asi que variarlos no tiene efecto.
-Lo que se varia es la celda del spreadsheet que los controla.
+Lo que se varia es la celda o la propiedad del VarSet que los controla.
 """
 
 import math
@@ -40,6 +40,15 @@ def _second_length_active(obj):
         return True
     return (str(getattr(obj, "SideType", "")) == "Two sides"
             and str(getattr(obj, "Type2", "")) == "Length")
+
+
+def _second_direction_active(obj):
+    return getattr(obj, "Occurrences2", 1) > 1
+
+
+def _partial_turn(obj):
+    """Una vuelta completa es una decision de diseno, no una cota."""
+    return obj.Angle.Value < 360
 
 
 def _always(obj):
@@ -77,6 +86,36 @@ FEATURE_PROPS = {
     ],
     "PartDesign::Draft": [("Angle", "deg", _always)],
     "PartDesign::Thickness": [("Value", "mm", _always)],
+    "PartDesign::LinearPattern": [
+        ("Length", "mm", _always),
+        ("Offset", "mm", _always),
+        ("Length2", "mm", _second_direction_active),
+        ("Offset2", "mm", _second_direction_active),
+    ],
+    "PartDesign::PolarPattern": [("Angle", "deg", _partial_turn),
+                                 ("Offset", "deg", _always)],
+}
+
+# Primitivas de Part y sus equivalentes de PartDesign
+for _name, _props in {
+    "Box": ("Length", "Width", "Height"),
+    "Cylinder": ("Radius", "Height"),
+    "Cone": ("Radius1", "Radius2", "Height"),
+    "Sphere": ("Radius",),
+    "Ellipsoid": ("Radius1", "Radius2", "Radius3"),
+    "Torus": ("Radius1", "Radius2"),
+    "Prism": ("Circumradius", "Height"),
+}.items():
+    for _prefix in ("Part::", "PartDesign::Additive", "PartDesign::Subtractive"):
+        FEATURE_PROPS[_prefix + _name] = [(p, "mm", _always) for p in _props]
+
+
+# Contenedores de variables creadas por el usuario, y su unidad por tipo.
+VARIABLE_SETS = ("App::VarSet", "App::PropertyBag")
+VARIABLE_UNITS = {
+    "App::PropertyLength": "mm", "App::PropertyDistance": "mm",
+    "App::PropertyAngle": "deg",
+    "App::PropertyFloat": "", "App::PropertyFloatConstraint": "",
 }
 
 
@@ -87,7 +126,7 @@ class Parameter:
                  value, unit="mm", constraint_index=None, cell=None):
         self.id = param_id              # Identificador unico (ej: "Sketch.3")
         self.source_name = source_name  # Nombre del objeto FreeCAD
-        self.param_type = param_type    # "sketch_constraint", "feature_property" o "spreadsheet_alias"
+        self.param_type = param_type    # "sketch_constraint", "feature_property", "spreadsheet_alias" o "variable"
         self.label = label              # Descripcion legible
         self.value = value              # Valor actual (float)
         self.unit = unit                # Unidad ("mm", "deg" o "" sin unidad)
@@ -235,6 +274,39 @@ def _detect_spreadsheet_aliases(doc):
     return params
 
 
+def _is_variable_set(obj):
+    # El PropertyBag de CAM es un objeto Python con su propio TypeId
+    return (obj.TypeId in VARIABLE_SETS
+            or type(getattr(obj, "Proxy", None)).__name__ == "PropertyBag")
+
+
+def _detect_variables(doc):
+    """Variables de VarSets y PropertyBags que alguna expresion utiliza."""
+    params = []
+    sets = [obj for obj in doc.Objects if _is_variable_set(obj)]
+    if not sets:
+        return params
+
+    used_names = set(re.findall(r"\w+", _expression_text(doc)))
+    for obj in sets:
+        bound = _bound_paths(obj)
+        for prop in obj.PropertiesList:
+            unit = VARIABLE_UNITS.get(obj.getTypeIdOfProperty(prop))
+            if (unit is None or prop in bound or prop not in used_names
+                    or "ReadOnly" in obj.getEditorMode(prop)):
+                continue
+            raw = getattr(obj, prop)
+            params.append(Parameter(
+                param_id=f"{obj.Name}.{prop}",
+                source_name=obj.Name,
+                param_type="variable",
+                label=f"{obj.Label}.{prop}",
+                value=float(getattr(raw, "Value", raw)),
+                unit=unit,
+            ))
+    return params
+
+
 def detect_parameters(doc=None):
     """
     Detecta todos los parametros dimensionales modificables del modelo.
@@ -254,6 +326,7 @@ def detect_parameters(doc=None):
     params.extend(_detect_sketch_constraints(doc))
     params.extend(_detect_feature_properties(doc))
     params.extend(_detect_spreadsheet_aliases(doc))
+    params.extend(_detect_variables(doc))
 
     return params
 

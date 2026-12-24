@@ -90,9 +90,19 @@ def run_analysis_dialog(ranges=None, params_map=None, mode="oat",
         if progress.wasCanceled():
             testers[0].cancel()
 
+    def on_prepare(step):
+        progress.setLabelText(f"Preparing the model (pass {step})...")
+        QtWidgets.QApplication.processEvents()
+        if progress.wasCanceled():
+            testers[0].cancel()
+
+    def on_start(tester):
+        testers.append(tester)
+        tester.on_prepare = on_prepare
+
     try:
         results = run_on_copy(doc, variations, params_map, callback=callback,
-                              hidden=not live_view, on_start=testers.append)
+                              hidden=not live_view, on_start=on_start)
     except Exception as exc:
         App.Console.PrintError(f"[DesignProof] Analysis failed: {exc}\n")
         QtWidgets.QMessageBox.critical(None, "Analysis failed", str(exc))
@@ -150,7 +160,9 @@ TOPOLOGY_HELP = (
     "A variation can regenerate without errors and still lose the design intent.\n"
     "A different number of faces, edges or vertices is a hint, not a proof:\n"
     "review those variations, and keep in mind that not every loss of design\n"
-    "intent changes the topology."
+    "intent changes the topology.\n"
+    "'No effect' lists the features that no longer add or remove material, such\n"
+    "as a pocket that misses the part."
 )
 
 
@@ -231,6 +243,16 @@ def _show_results(results, params_map, metrics, report):
     summary_label.setToolTip(TOPOLOGY_HELP)
     layout.addWidget(summary_label)
 
+    if summary["pre_invalid"]:
+        warning = QtWidgets.QLabel(
+            "<b>These features already failed in the original model:</b> "
+            f"{', '.join(summary['pre_invalid'])}.<br>"
+            "Repair them first: the results are not reliable until then.")
+        warning.setWordWrap(True)
+        warning.setStyleSheet(
+            "background:#FFF3CD; color:#664D03; padding:6px;")
+        layout.addWidget(warning)
+
     # Tabs for details
     tabs = QtWidgets.QTabWidget()
     layout.addWidget(tabs)
@@ -270,6 +292,8 @@ def _show_results(results, params_map, metrics, report):
         results_table.setItem(i, 5, QtWidgets.QTableWidgetItem(feats))
 
         topology = {True: "same", False: "changed", None: ""}[r.same_topology]
+        if r.lost_features:
+            topology += f" (no effect: {', '.join(r.lost_features)})"
         topology_item = QtWidgets.QTableWidgetItem(topology)
         if r.same_topology is False:
             topology_item.setBackground(QtGui.QColor(255, 255, 200))

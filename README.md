@@ -58,7 +58,7 @@ Standalone dependency analysis with complexity metrics (degree entropy, cyclomat
 
 ## Features
 
-- **Automatic parameter detection** -- Sketch constraints (Distance, DistanceX, DistanceY, Radius, Diameter, Angle), feature dimensions (Extrusion, Pad, Pocket, Revolution, Groove, Fillet, Chamfer, Hole, Draft, Thickness), and spreadsheet cells with an alias that drive the model.
+- **Automatic parameter detection** -- Sketch constraints (Distance, DistanceX, DistanceY, Radius, Diameter, Angle), feature dimensions (Extrusion, Pad, Pocket, Revolution, Groove, Fillet, Chamfer, Hole, Draft, Thickness, patterns), primitives (boxes, cylinders, cones, spheres, ellipsoids, tori and prisms), and the spreadsheet cells with an alias, VarSet and PropertyBag variables that drive the model.
 - **Four variation modes** -- One-at-a-Time (OAT), Full Factorial, Random Sampling, and Robustness Curve.
 - **Interactive GUI** -- Parameter table with editable ranges, preset margins (+/-10%, 20%, 30%, 50%), save/load configuration as JSON.
 - **Robust ranges** -- How far each dimension can move before something fails, or how much each one affects the success rate.
@@ -100,7 +100,10 @@ What differs from the papers, or does not come from them:
 - **Invalid shapes** are reported as WARNING and do not count as a success. Aranburu et al. count system warnings as successes.
 - **Angles** vary by half the percentage, in degrees (30% is ±15°). Nerenst et al. apply the percentage to every dimension.
 - **Graph metrics** are not comparable with Table 2 of Aranburu et al., which does not give the formulas for Li entropy and average node connectivity.
-- **Edge names** -- FreeCAD 1.1 can rename the edges of a model during its first recomputes after editing or opening it, which can break a fillet on its own. DesignProof recomputes the copy until the names are stable, so that this is not blamed on a dimension.
+- **Edge names** -- FreeCAD 1.1 can rename the edges of a model during its first recomputes after editing or opening it, which can break a fillet on its own. DesignProof first recomputes the copy until the names are stable, so that this is not blamed on a dimension. Long feature trees need more passes.
+- **Models with errors** -- features that already fail in the original model are listed as a warning and left out of the count. Repair them before trusting the results.
+- **Lost features** -- a variation that passes with a feature that no longer adds or removes material (such as a pocket that misses the part) is flagged with the name of that feature.
+- **Drawings, CAM and FEM** objects use the part but are not part of the model. Their errors do not count.
 - **Impossible combinations** count as failures, as in Aranburu et al. The success rate is best used to compare versions of the same model with the same parameters and ranges.
 
 ## Usage
@@ -156,24 +159,35 @@ print(f"Success rate: {passed}/{len(results)} ({passed/len(results)*100:.1f}%)")
 
 ## Validated results
 
-> **These figures were obtained with v0.1.3 and need to be re-run.** That version could report a PASS for values that never reached the model, so the rates may be too high.
+Tested with FreeCAD 1.1.3 on Windows. One dimension at a time (OAT, ±30%, 5 steps):
 
-Tested on 5 models of varying complexity with FreeCAD 1.1 on Windows:
+| Model | Type | Parameters | Variations | Success rate | Warnings | Rating |
+|-------|------|-----------|------------|--------------|----------|--------|
+| Bracket (Rookies060) | PartDesign | 27 | 109 | 78.0% | 0 | GOOD |
+| Flange (Rookies062) | PartDesign | 16 | 65 | 95.4% | 0 | EXCELLENT |
+| Lever (Rookies063) | PartDesign | 22 | 89 | 77.5% | 6 | GOOD |
+| Part (Rookies064) | Part WB | 23 | 93 | 95.7%* | 0 | EXCELLENT |
+| TestModel | PartDesign | 8 | 33 | 93.9% | 0 | EXCELLENT |
 
-| Model | Type | Parameters | Variations | Success Rate | Rating |
-|-------|------|-----------|------------|-------------|--------|
-| Bracket (Rookies060) | PartDesign | 26 | 107 | 100.0% | EXCELLENT |
-| Flange (Rookies062) | PartDesign | 14 | 58 | 100.0% | EXCELLENT |
-| Lever (Rookies063) | PartDesign | 20 | 81 | 100.0% | EXCELLENT |
-| Part (Rookies064) | Part WB | 23 | 93 | 100.0% | EXCELLENT |
-| TestModel | PartDesign | 7 | 29 | 93.1% | EXCELLENT |
+All dimensions at once (Robustness Curve), success rate at each level:
 
-Test models sourced from the FreeCAD Rookies series by Paulo Ferreira 3D (GrabCAD). Mode: OAT, +/-30%, 5 steps. Not yet tested on Linux or macOS -- feedback from other platforms is welcome.
+| Model | ±1% | ±5% | ±10% | ±30% | ±50% | ±80% |
+|-------|-----|-----|------|------|------|------|
+| Bracket | 91.4% | 19.5% | 3.1% | 0% | 0% | 0% |
+| Flange | 100% | 79.7% | 75.0% | 55.5% | 35.2% | 16.4% |
+| Lever | 100% | 39.8% | 24.2% | 6.2% | 3.1% | 1.6% |
+| TestModel | 100% | 100% | 100% | 31.2% | 28.1% | 10.9% |
+
+\* One sketch of this model already fails in the original file. DesignProof reports it, and the model has no useful curve until that sketch is repaired.
+
+Version 0.1.3 reported 100% for the first four models. Those figures were wrong, see the [changelog](CHANGELOG.md).
+
+The Rookies models come from the FreeCAD Rookies series by Paulo Ferreira 3D (GrabCAD). Not yet tested on FreeCAD 26.3, Linux or macOS -- feedback is welcome.
 
 ## Known limitations
 
-- Only detects dimensional parameters. Fillets, chamfers and primitives from the Part workbench are not covered. Booleans, enumerations, and placement parameters are not yet supported.
-- Dimensions driven by an expression are skipped: vary the spreadsheet cell that drives them instead. Parameters in external files are not detected.
+- Only detects dimensional parameters. Fillets and chamfers from the Part workbench, wedges and the angles of primitives are not covered. Booleans, enumerations, and placement parameters are not yet supported.
+- Dimensions driven by an expression are skipped: vary the spreadsheet cell or VarSet variable that drives them instead. Parameters in external files are not detected.
 - An analysis is limited to 10,000 variations, which Full Factorial mode reaches quickly (exponential growth).
 - Fillet and Chamfer features are commonly the most sensitive to parameter changes -- in the test set used, they account for most regeneration failures.
 

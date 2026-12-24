@@ -27,9 +27,22 @@ from contextlib import contextmanager
 # nominal se considera degenerada.
 DEGENERATE_RATIO = 1e-6
 
-# Ejes y planos de referencia: tienen caras, pero no son piezas.
-MAX_SETTLE_ROUNDS = 5  # Ver RobustnessTester._settle_names
-REFERENCE_TYPES = ("App::DatumElement", "Part::Datum")
+# Regeneraciones seguidas sin progreso antes de dejar de esperar.
+SETTLE_PATIENCE = 3  # Ver RobustnessTester._settle_names
+
+# No son piezas: ejes y planos de referencia, y grupos (que repiten en su
+# Shape las piezas que contienen).
+REFERENCE_TYPES = ("App::DatumElement", "Part::Datum",
+                   "App::DocumentObjectGroup", "App::Part")
+
+# Planos, mecanizado y calculo: usan la pieza, pero no son el modelo.
+AUXILIARY_PREFIXES = ("TechDraw::", "Path::", "Fem::")
+
+
+class Results(list):
+    """Lista de VariationResult, con los errores previos al analisis."""
+
+    pre_invalid = ()  # Features que ya fallaban en el modelo original
 
 
 class VariationResult:
@@ -49,6 +62,7 @@ class VariationResult:
         self.error_message = ""
         self.volume_change_pct = 0.0    # Cambio de volumen vs nominal
         self.same_topology = None       # Solo en PASS: mismas caras, aristas...
+        self.lost_features = []         # Solo en PASS: dejan de cambiar la pieza
 
     @property
     def label(self):
@@ -86,12 +100,14 @@ class RobustnessTester:
         if doc is None:
             raise RuntimeError("No hay documento activo")
         self.doc = doc
+        self.on_prepare = None     # Funcion(pasada) llamada al preparar el modelo
         self._cancelled = False
         self._pre_invalid = set()  # Features ya invalidos antes de empezar
         self._results = {}         # {nombre: (medida, valor nominal)}
         self._nominal_volume = 0.0
         self._topology = None      # Topologia nominal
-        self._driven = set()       # Sketches controlados por expresiones
+        self._auxiliary = auxiliary_objects(doc)
+        self._effective = set()    # Features que cambian la pieza nominal
 
     def _record_pre_existing_errors(self):
         """
@@ -101,7 +117,7 @@ class RobustnessTester:
         """
         self._pre_invalid = set()
         for obj in self.doc.Objects:
-            if hasattr(obj, 'State') and 'Invalid' in str(obj.State):
+            if 'Invalid' in obj.State and obj.Name not in self._auxiliary:
                 self._pre_invalid.add(obj.Name)
         if self._pre_invalid:
             print(f"  AVISO: {len(self._pre_invalid)} feature(s) ya invalido(s) "
@@ -117,97 +133,53 @@ class RobustnessTester:
         return {name: count_topology(_shape(self.doc.getObject(name)))
                 for name in self._results}
 
+    def _effective_features(self):
+        """Features de PartDesign que anaden o quitan material."""
+        return {
+            obj.Name for obj in self.doc.Objects
+            if _shape(obj) is not None
+            and _shape(getattr(obj, "BaseFeature", None)) is not None
+            and not (_same(obj.Shape.Volume, obj.BaseFeature.Shape.Volume)
+                     and _same(obj.Shape.Area, obj.BaseFeature.Shape.Area))
+        }
+
     def _settle_names(self):
         """
         Regenera el modelo sin cambios hasta que los nombres internos de
         caras y aristas se estabilizan.
 
         En un modelo recien editado o abierto, FreeCAD 1.1 los cambia en las
-        dos primeras regeneraciones. Un redondeo podria perder su arista por
+        primeras regeneraciones, mas cuanto mas largo es el arbol. Un redondeo podria perder su arista por
         ese motivo, y el fallo se atribuiria a la cota variada.
+
+        En algunos modelos hay nombres que cambian siempre: se deja de
+        esperar cuando el numero de objetos afectados ya no baja.
         """
         def names():
-            return {
-                obj.Name: _shape(obj).ElementReverseMap
-                for obj in self.doc.Objects if _shape(obj) is not None
-            }
+            return {obj.Name: _shape(obj).ElementReverseMap
+                    for obj in objects if _shape(obj) is not None}
 
+        objects = [obj for obj in self.doc.Objects
+                   if hasattr(obj, "Shape") and obj.Name not in self._auxiliary]
         previous = names()
-        for _ in range(MAX_SETTLE_ROUNDS):
-            for obj in self.doc.Objects:
-                if hasattr(obj, "Shape"):
-                    obj.touch()
+        fewest = len(previous) + 1
+        step = stalled = 0
+        while stalled < SETTLE_PATIENCE:
+            step += 1
+            if self.on_prepare:
+                self.on_prepare(step)
+            if self._cancelled:
+                break
+            for obj in objects:
+                obj.touch()
             self.doc.recompute()
             current = names()
-            if current == previous:
+            changed = sum(current[n] != previous.get(n) for n in current)
+            if not changed:
                 break
+            stalled = 0 if changed < fewest else stalled + 1
+            fewest = min(fewest, changed)
             previous = current
-
-    def _read_links(self):
-        """Referencias a caras y aristas: {(objeto, propiedad): valor}."""
-        return {
-            (obj.Name, prop): getattr(obj, prop)
-            for obj in self.doc.Objects for prop in obj.PropertiesList
-            if obj.getTypeIdOfProperty(prop).startswith("App::PropertyLinkSub")
-        }
-
-    def _repair_links(self, links):
-        """
-        Tras un fallo, FreeCAD marca como perdidas las referencias a aristas
-        que han desaparecido y no las recupera al volver al modelo original.
-        """
-        self.doc.recompute()
-        broken = [key for key, value in self._read_links().items()
-                  if value != links.get(key, value)]
-        for name, prop in broken:
-            setattr(self.doc.getObject(name), prop, links[(name, prop)])
-        if broken:
-            self.doc.recompute()
-
-    def _snapshot(self, params_map):
-        """Guarda el estado exacto de todo lo que el test puede modificar."""
-        snapshot = {}
-        for param_id, param in params_map.items():
-            obj = self.doc.getObject(param.source_name)
-            if obj is None:
-                continue
-            if param.param_type == "sketch_constraint":
-                key = (obj.Name, None)
-                if key not in snapshot:
-                    # Tambien la geometria: tras una variacion fallida el
-                    # solver partiria de un sketch deformado.
-                    snapshot[key] = (obj.Geometry, obj.Constraints)
-            elif param.param_type == "spreadsheet_alias":
-                snapshot[(obj.Name, param.cell)] = obj.getContents(param.cell)
-            else:
-                prop = param_id.split(".")[-1]
-                snapshot[(obj.Name, prop)] = getattr(obj, prop)
-
-        # Los sketches controlados por expresiones cambian al variar su
-        # spreadsheet, aunque no tengan parametros propios.
-        self._driven = {
-            obj.Name for obj in self.doc.Objects
-            if obj.TypeId == "Sketcher::SketchObject" and obj.ExpressionEngine
-        }
-        for name in self._driven:
-            obj = self.doc.getObject(name)
-            snapshot[(name, None)] = (obj.Geometry, obj.Constraints)
-        return snapshot
-
-    def _restore(self, snapshot, names=None):
-        """Restaura el snapshot (solo los objetos en names, si se indica)."""
-        if names is not None:
-            names = names | self._driven
-        for (name, prop), saved in snapshot.items():
-            if names is not None and name not in names:
-                continue
-            obj = self.doc.getObject(name)
-            if prop is None:
-                obj.Geometry, obj.Constraints = saved
-            elif obj.TypeId == "Spreadsheet::Sheet":
-                obj.set(prop, saved)
-            else:
-                setattr(obj, prop, saved)
 
     def _read_value(self, param):
         """Valor actual del parametro en el modelo, en param.unit."""
@@ -221,6 +193,15 @@ class RobustnessTester:
             raw = getattr(obj, param.id.split(".")[-1])
         return float(getattr(raw, "Value", raw))
 
+    def _is_set(self, param, value):
+        """True si el modelo ya tiene ese valor y no hace falta escribirlo."""
+        if param.param_type == "spreadsheet_alias":
+            # get() devuelve el valor del ultimo recompute, que puede ser el
+            # de la variacion anterior: mirar el contenido de la celda.
+            content = self.doc.getObject(param.source_name).getContents(param.cell)
+            return _same(App.Units.Quantity(content.lstrip("=")).Value, value)
+        return _same(self._read_value(param), value)
+
     def _write_value(self, param, value):
         """Escribe el valor en el modelo. Lanza una excepcion si se rechaza."""
         obj = self.doc.getObject(param.source_name)
@@ -233,21 +214,20 @@ class RobustnessTester:
             obj.set(param.cell, f"={value:.10f} {param.unit}".rstrip())
         else:
             setattr(obj, param.id.split(".")[-1],
-                    App.Units.Quantity(value, param.unit))
+                    App.Units.Quantity(value, param.unit) if param.unit else value)
 
     def _apply_values(self, values, params_map):
         """
         Aplica los valores que difieren del modelo actual.
 
         Returns:
-            (errores {param_id: mensaje}, nombres de objetos modificados)
+            errores {param_id: mensaje}
         """
         errors = {}
-        touched = set()
         pending = {}
         for param_id, value in values.items():
             param = params_map[param_id]
-            if not _same(self._read_value(param), value):
+            if not self._is_set(param, value):
                 pending[param_id] = value
 
         # Al cambiar varias cotas, un estado intermedio puede no tener
@@ -256,16 +236,19 @@ class RobustnessTester:
             errors = {}
             for param_id, value in pending.items():
                 param = params_map[param_id]
-                touched.add(param.source_name)
                 try:
                     self._write_value(param, value)
                 except Exception as e:
-                    errors[param_id] = f"{type(e).__name__}: {e}"
+                    # FreeCAD da este mensaje cuando el solver no converge
+                    errors[param_id] = (
+                        "the sketch has no solution for this value"
+                        if "Invalid constraint index" in str(e)
+                        else f"{type(e).__name__}: {e}")
             if len(errors) == len(pending):
                 break
             pending = {pid: pending[pid] for pid in errors}
 
-        return errors, touched
+        return errors
 
     def _check_recompute(self):
         """
@@ -282,14 +265,9 @@ class RobustnessTester:
 
         failures = []
         for obj in self.doc.Objects:
-            if obj.Name in self._pre_invalid or 'Invalid' not in obj.State:
+            if ('Invalid' not in obj.State or obj.Name in self._pre_invalid
+                    or obj.Name in self._auxiliary):
                 continue
-            # Solo en headless, los sketches adjuntos al Origin pueden quedar
-            # 'Invalid' aunque el modelo regenere bien.
-            if not App.GuiUp and 'Sketcher' in obj.TypeId:
-                shape = _shape(obj)
-                if shape is not None and shape.isValid():
-                    continue
             failures.append((obj.Name, f"State={obj.State}"))
 
         shape_valid = True
@@ -310,7 +288,7 @@ class RobustnessTester:
 
     def _test_variation(self, result, params_map):
         """Aplica una variacion y rellena su VariationResult."""
-        errors, touched = self._apply_values(result.values, params_map)
+        errors = self._apply_values(result.values, params_map)
         (failures, result.shape_valid,
          result.volume, result.recompute_time) = self._check_recompute()
 
@@ -332,6 +310,9 @@ class RobustnessTester:
         result.success = not failures
         if result.status == "PASS":
             result.same_topology = self._read_topology() == self._topology
+            if not result.same_topology:
+                result.lost_features = sorted(
+                    self._effective - self._effective_features())
         if failures:
             # La feature que falla conserva el Shape de una variacion anterior
             result.volume = 0.0
@@ -340,7 +321,6 @@ class RobustnessTester:
                 (result.volume - self._nominal_volume)
                 / self._nominal_volume * 100
             )
-        return touched
 
     def cancel(self):
         """Permite cancelar el test desde otro hilo (ej: GUI)."""
@@ -358,10 +338,10 @@ class RobustnessTester:
                      variacion. Util para barras de progreso.
 
         Returns:
-            Lista de VariationResult.
+            Results (lista de VariationResult).
         """
         self._cancelled = False
-        results = []
+        results = Results()
         total = len(variations)
 
         # Recompute inicial para revelar errores latentes (ej: Origin
@@ -371,9 +351,11 @@ class RobustnessTester:
 
         # Registrar features ya invalidos antes de empezar
         self._record_pre_existing_errors()
+        results.pre_invalid = sorted(self._pre_invalid)
 
         self._results = find_result_objects(self.doc, self._pre_invalid)
         self._topology = self._read_topology()
+        self._effective = self._effective_features()
         if not self._results:
             raise ValueError("The model has no solid or surface to check.")
         self._nominal_volume = sum(
@@ -381,18 +363,20 @@ class RobustnessTester:
             if measure == "Volume"
         )
 
-        snapshot = self._snapshot(params_map)
-        links = self._read_links()
-
+        # Cada variacion es una transaccion que se deshace al terminar. Asi
+        # todas parten del modelo original, incluidas la forma de los sketches
+        # y las referencias a aristas que FreeCAD pierde en un fallo.
+        undo_mode = self.doc.UndoMode
+        self.doc.UndoMode = 1
         try:
             for i, variation in enumerate(variations):
                 if self._cancelled:
                     break
 
                 result = VariationResult(index=i, values=dict(variation))
-                touched = None  # Si algo falla, restaurar todo
+                self.doc.openTransaction("DesignProof")
                 try:
-                    touched = self._test_variation(result, params_map)
+                    self._test_variation(result, params_map)
                 except Exception as e:
                     result.success = False
                     result.error_message = f"Fatal: {type(e).__name__}: {e}"
@@ -401,14 +385,13 @@ class RobustnessTester:
                 if callback:
                     callback(i, total, result)
 
-                # Cada variacion parte del modelo original, para que el
-                # resultado no dependa de las anteriores.
-                self._restore(snapshot, touched)
+                self.doc.abortTransaction()
                 if result.status != "PASS":
-                    self._repair_links(links)
+                    self.doc.recompute()  # Limpia los estados de error
         finally:
-            self._restore(snapshot)
-            self._repair_links(links)
+            self.doc.abortTransaction()
+            self.doc.UndoMode = undo_mode
+            self.doc.recompute()
 
         return results
 
@@ -421,6 +404,23 @@ def _shape(obj):
     return shape
 
 
+def auxiliary_objects(doc):
+    """
+    Nombres de los objetos que usan el modelo sin formar parte de el: planos,
+    analisis FEM y trabajos CAM con su bloque, sus copias y sus herramientas.
+    """
+    names = set()
+    for obj in doc.Objects:
+        module = type(getattr(obj, "Proxy", None)).__module__
+        if obj.TypeId.startswith(AUXILIARY_PREFIXES) or (
+                module.startswith("Path.") and hasattr(obj, "Shape")):
+            names.add(obj.Name)
+        model = getattr(obj, "Model", None)
+        if obj.TypeId.startswith("Path::") and hasattr(model, "Group"):
+            names.update([model.Name] + [clone.Name for clone in model.Group])
+    return names
+
+
 def find_result_objects(doc, exclude=()):
     """
     Localiza las piezas finales del modelo: objetos con solidos que
@@ -430,6 +430,7 @@ def find_result_objects(doc, exclude=()):
     Returns:
         dict {nombre: (medida, valor)}, con medida "Volume" o "Area".
     """
+    exclude = auxiliary_objects(doc) | set(exclude)
     for elements, measure in (("Solids", "Volume"), ("Faces", "Area")):
         names = {
             obj.Name for obj in doc.Objects
@@ -510,7 +511,7 @@ def run_on_copy(doc, variations, params_map, callback=None, hidden=True,
                   guardar el tester para cancelarlo.
 
     Returns:
-        Lista de VariationResult.
+        Results (lista de VariationResult).
     """
     with working_copy(doc, hidden) as copy:
         tester = RobustnessTester(copy)
