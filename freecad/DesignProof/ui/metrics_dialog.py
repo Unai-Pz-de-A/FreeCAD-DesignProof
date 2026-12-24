@@ -13,7 +13,7 @@ import FreeCADGui as Gui
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.dependency_analyzer import (
-    analyze_dependencies, build_graph
+    analyze_dependencies, under_constrained_sketches
 )
 
 
@@ -41,9 +41,14 @@ def show_metrics_dialog():
         "edge_count": "Total dependencies (edges in the graph)",
         "average_degree": "Average connections per feature (2*E/N)",
         "max_depth": "Longest dependency chain",
-        "cyclomatic_complexity": "Graph interconnection (E-N+2P). Tree=1, higher=more cross-refs",
+        "cyclomatic_complexity": "Independent paths (E-N+inputs+outputs, Davis 2014). Linear chain=1",
         "graph_density": "How connected the graph is (0=sparse, 1=complete)",
-        "li_entropy": "Heterogeneity of dependency structure (bits)",
+        "degree_entropy": "Heterogeneity of dependency structure (bits)",
+        "faces": "Faces of the final parts",
+        "edges": "Edges of the final parts",
+        "vertices": "Vertices of the final parts",
+        "under_constrained_sketches": "Sketches that can deform unexpectedly when a dimension changes",
+        "sketch_free_dof": "Degrees of freedom left in those sketches",
     }
 
     m_table = QtWidgets.QTableWidget()
@@ -62,6 +67,13 @@ def show_metrics_dialog():
 
     m_table.resizeColumnsToContents()
     layout.addWidget(m_table)
+
+    loose = under_constrained_sketches(doc)
+    if loose:
+        label = QtWidgets.QLabel("<b>Under-constrained sketches:</b> " + ", ".join(
+            f"{name} ({dof} DoF)" for name, dof in loose.items()))
+        label.setWordWrap(True)
+        layout.addWidget(label)
 
     # Dependency list
     layout.addWidget(QtWidgets.QLabel("<h3>Feature Dependencies</h3>"))

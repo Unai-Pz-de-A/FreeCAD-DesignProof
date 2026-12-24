@@ -16,6 +16,88 @@ import os
 from datetime import datetime
 
 
+def rate_robustness(success_rate):
+    """
+    Etiqueta orientativa para la tasa de exito. Los umbrales son propios de
+    DesignProof: no proceden de los papers.
+    """
+    for limit, rating in ((90, "EXCELLENT"), (70, "GOOD"),
+                          (50, "MODERATE"), (25, "POOR")):
+        if success_rate >= limit:
+            return rating
+    return "CRITICAL"
+
+
+def _rate(results):
+    return sum(r.status == "PASS" for r in results) / len(results) * 100
+
+
+def success_by_level(results):
+    """Curva de robustez: {amplitud: % de exito}. Vacio en otros modos."""
+    levels = {}
+    for r in results:
+        if r.level is not None:
+            levels.setdefault(r.level, []).append(r)
+    return {level: round(_rate(group), 1) for level, group in levels.items()}
+
+
+def robust_ranges(results):
+    """
+    Modo OAT: tramo alrededor del valor nominal en que todas las variaciones
+    probadas de cada parametro dan PASS.
+
+    Returns:
+        dict {param_id: (min robusto, max robusto, min probado, max probado)}
+    """
+    nominal = next((r for r in results if r.is_nominal), None)
+    if nominal is None or nominal.status != "PASS":
+        return {}
+
+    tested = {}
+    for r in results:
+        if r.varied_param:
+            tested.setdefault(r.varied_param, []).append(
+                (r.values[r.varied_param], r.status == "PASS"))
+
+    ranges = {}
+    for pid, points in tested.items():
+        start = nominal.values[pid]
+        ends = []
+        for side in (sorted((p for p in points if p[0] < start), reverse=True),
+                     sorted(p for p in points if p[0] > start)):
+            end = start
+            for value, ok in side:
+                if not ok:
+                    break
+                end = value
+            ends.append(end)
+        values = [value for value, _ in points] + [start]
+        ranges[pid] = (ends[0], ends[1], min(values), max(values))
+    return ranges
+
+
+def parameter_effects(results):
+    """
+    Modos con combinaciones: cuanto cambia la tasa de exito, en puntos, entre
+    el mejor y el peor valor de cada parametro. En la curva de robustez se
+    calcula en cada amplitud y se promedia.
+    """
+    groups = {}
+    for r in results:
+        if not r.varied_param and not r.is_nominal:
+            groups.setdefault(r.level, []).append(r)
+
+    effects = {}
+    for group in groups.values():
+        for pid in group[0].values:
+            by_value = {}
+            for r in group:
+                by_value.setdefault(r.values[pid], []).append(r)
+            rates = [_rate(same) for same in by_value.values()]
+            effects.setdefault(pid, []).append(max(rates) - min(rates))
+    return {pid: round(sum(v) / len(v), 1) for pid, v in effects.items()}
+
+
 def _compute_summary(results):
     """Calcula estadisticas resumen de los resultados."""
     total = len(results)
@@ -31,19 +113,13 @@ def _compute_summary(results):
     avg_time = sum(times) / len(times) if times else 0
 
     # Identificar parametros mas problematicos
-    # En modo OAT: usar varied_param (el parametro que realmente se vario)
-    # En factorial/random: contar todos los parametros de variaciones fallidas
+    # Solo en OAT; con combinaciones se usa parameter_effects
     param_fail_count = {}
     for r in results:
         if r.status != "FAIL":
             continue
         if r.varied_param is not None:
-            # Modo OAT: solo contar el parametro variado
             param_fail_count[r.varied_param] = param_fail_count.get(r.varied_param, 0) + 1
-        else:
-            # Nominal o factorial/random: contar todos
-            for pid in r.values:
-                param_fail_count[pid] = param_fail_count.get(pid, 0) + 1
 
     # Features que mas fallan
     feature_fail_count = {}
@@ -59,6 +135,11 @@ def _compute_summary(results):
         "warnings": warnings,
         "failed": failed,
         "success_rate": round(success_rate, 2),
+        "rating": rate_robustness(success_rate),
+        "same_topology": sum(1 for r in results if r.same_topology),
+        "success_by_level": success_by_level(results),
+        "robust_ranges": robust_ranges(results),
+        "param_effects": parameter_effects(results),
         "avg_recompute_time": round(avg_time, 4),
         "param_fail_count": param_fail_count,
         "feature_fail_count": feature_fail_count,
@@ -82,7 +163,7 @@ def generate_csv(results, params_map, output_path):
         writer = csv.writer(f)
 
         # Cabecera
-        header = ["Index", "Status", "VariedParam", "Volume_mm3",
+        header = ["Index", "Status", "VariedParam", "SameTopology", "Volume_mm3",
                   "VolumeChange_pct", "RecomputeTime_s",
                   "FailedFeatures", "ErrorMessage"]
         # Anadir nombres de parametros como columnas
@@ -97,13 +178,13 @@ def generate_csv(results, params_map, output_path):
                 f"{name}: {detail}" for name, detail in r.failed_features
             ) if r.failed_features else ""
 
-            varied = r.varied_param if r.varied_param else "(nominal)"
             row = [
                 r.index,
                 r.status,
-                varied,
-                round(r.volume, 2),
-                round(r.volume_change_pct, 2),
+                r.label,
+                "" if r.same_topology is None else r.same_topology,
+                "" if r.status == "FAIL" else round(r.volume, 2),
+                "" if r.status == "FAIL" else round(r.volume_change_pct, 2),
                 round(r.recompute_time, 4),
                 failed_str,
                 r.error_message,
@@ -133,22 +214,36 @@ def generate_summary_text(summary, metrics=None):
     lines.append(f"  Warnings:            {summary['warnings']}")
     lines.append(f"  Failed:              {summary['failed']}")
     lines.append(f"  Success rate:        {rate:.1f}%")
+    lines.append(f"  Same topology:       {summary['same_topology']} "
+                 f"of {summary['passed']} passed")
     lines.append(f"  Avg recompute time:  {summary['avg_recompute_time']:.4f} s")
     lines.append("")
 
-    # Clasificacion de robustez
-    if rate >= 90:
-        robustness = "EXCELLENT"
-    elif rate >= 70:
-        robustness = "GOOD"
-    elif rate >= 50:
-        robustness = "MODERATE"
-    elif rate >= 25:
-        robustness = "POOR"
-    else:
-        robustness = "CRITICAL"
-    lines.append(f"  Robustness rating:   {robustness}")
+    lines.append(f"  Robustness rating:   {summary['rating']}")
     lines.append("")
+
+    if summary["success_by_level"]:
+        lines.append("  Robustness curve (all parameters at once):")
+        for level, level_rate in summary["success_by_level"].items():
+            lines.append(f"    +/-{level:<3d}% {level_rate:6.1f}%")
+        lines.append("")
+
+    limited = {pid: r for pid, r in summary["robust_ranges"].items()
+               if r[:2] != r[2:]}
+    if limited:
+        lines.append("  Robust range of the parameters that fail (tested range):")
+        for pid, (low, high, tested_low, tested_high) in limited.items():
+            lines.append(f"    {pid:25s} {low:g} to {high:g} "
+                         f"({tested_low:g} to {tested_high:g})")
+        lines.append("")
+
+    effects = [e for e in sorted(summary["param_effects"].items(),
+                                 key=lambda x: x[1], reverse=True) if e[1] > 0]
+    if effects:
+        lines.append("  Parameters with most effect on the success rate:")
+        for pid, effect in effects[:5]:
+            lines.append(f"    {pid:25s} {effect:.1f} points")
+        lines.append("")
 
     # Features mas problematicos
     if summary["feature_fail_count"]:

@@ -28,6 +28,7 @@ from contextlib import contextmanager
 DEGENERATE_RATIO = 1e-6
 
 # Ejes y planos de referencia: tienen caras, pero no son piezas.
+MAX_SETTLE_ROUNDS = 5  # Ver RobustnessTester._settle_names
 REFERENCE_TYPES = ("App::DatumElement", "Part::Datum")
 
 
@@ -37,6 +38,8 @@ class VariationResult:
     def __init__(self, index, values):
         self.index = index
         self.varied_param = values.pop("_varied_param", None)  # OAT: que parametro se vario
+        self.is_nominal = values.pop("_nominal", False)  # Modelo sin variar
+        self.level = values.pop("_level", None)  # Curva de robustez: +/-%
         self.values = values            # {param_id: valor}
         self.success = False            # Regenero sin errores ni degenerar
         self.shape_valid = False        # Pasa la comprobacion BRep
@@ -45,6 +48,16 @@ class VariationResult:
         self.recompute_time = 0.0       # Segundos
         self.error_message = ""
         self.volume_change_pct = 0.0    # Cambio de volumen vs nominal
+        self.same_topology = None       # Solo en PASS: mismas caras, aristas...
+
+    @property
+    def label(self):
+        """Que se vario, para mostrarlo al usuario."""
+        if self.varied_param:
+            return self.varied_param
+        if self.is_nominal:
+            return "(nominal)"
+        return f"+/-{self.level}%" if self.level else "(combination)"
 
     @property
     def status(self):
@@ -77,6 +90,7 @@ class RobustnessTester:
         self._pre_invalid = set()  # Features ya invalidos antes de empezar
         self._results = {}         # {nombre: (medida, valor nominal)}
         self._nominal_volume = 0.0
+        self._topology = None      # Topologia nominal
         self._driven = set()       # Sketches controlados por expresiones
 
     def _record_pre_existing_errors(self):
@@ -94,31 +108,61 @@ class RobustnessTester:
                   f"antes del test: {', '.join(self._pre_invalid)}")
             print(f"  Estos se excluiran del analisis de fallos.")
 
-    def _find_result_objects(self):
+    def _read_topology(self):
         """
-        Localiza las piezas finales del modelo: objetos con solidos que
-        ningun otro solido consume. Un sketch o un plano suelto no cuenta.
-        Si no hay solidos, usa las superficies y mide su area.
+        Numero de solidos, caras, aristas y vertices de cada pieza. Si cambia
+        respecto al nominal, ha podido desaparecer o romperse algun elemento
+        (un taladro, un redondeo...) aunque el modelo regenere sin errores.
         """
-        for elements, measure in (("Solids", "Volume"), ("Faces", "Area")):
-            names = {
-                obj.Name for obj in self.doc.Objects
-                if _shape(obj) is not None and getattr(_shape(obj), elements)
-                and obj.Name not in self._pre_invalid
-                and not any(obj.isDerivedFrom(t) for t in REFERENCE_TYPES)
+        return {name: count_topology(_shape(self.doc.getObject(name)))
+                for name in self._results}
+
+    def _settle_names(self):
+        """
+        Regenera el modelo sin cambios hasta que los nombres internos de
+        caras y aristas se estabilizan.
+
+        En un modelo recien editado o abierto, FreeCAD 1.1 los cambia en las
+        dos primeras regeneraciones. Un redondeo podria perder su arista por
+        ese motivo, y el fallo se atribuiria a la cota variada.
+        """
+        def names():
+            return {
+                obj.Name: _shape(obj).ElementReverseMap
+                for obj in self.doc.Objects if _shape(obj) is not None
             }
-            finals = [
-                name for name in names
-                if not any(user.Name in names and user.Document == self.doc
-                           for user in self.doc.getObject(name).InList)
-            ]
-            if finals:
-                return {
-                    name: (measure,
-                           getattr(_shape(self.doc.getObject(name)), measure))
-                    for name in finals
-                }
-        return {}
+
+        previous = names()
+        for _ in range(MAX_SETTLE_ROUNDS):
+            for obj in self.doc.Objects:
+                if hasattr(obj, "Shape"):
+                    obj.touch()
+            self.doc.recompute()
+            current = names()
+            if current == previous:
+                break
+            previous = current
+
+    def _read_links(self):
+        """Referencias a caras y aristas: {(objeto, propiedad): valor}."""
+        return {
+            (obj.Name, prop): getattr(obj, prop)
+            for obj in self.doc.Objects for prop in obj.PropertiesList
+            if obj.getTypeIdOfProperty(prop).startswith("App::PropertyLinkSub")
+        }
+
+    def _repair_links(self, links):
+        """
+        Tras un fallo, FreeCAD marca como perdidas las referencias a aristas
+        que han desaparecido y no las recupera al volver al modelo original.
+        """
+        self.doc.recompute()
+        broken = [key for key, value in self._read_links().items()
+                  if value != links.get(key, value)]
+        for name, prop in broken:
+            setattr(self.doc.getObject(name), prop, links[(name, prop)])
+        if broken:
+            self.doc.recompute()
 
     def _snapshot(self, params_map):
         """Guarda el estado exacto de todo lo que el test puede modificar."""
@@ -286,7 +330,12 @@ class RobustnessTester:
         result.error_message = "; ".join(
             f"{pid}: {msg}" for pid, msg in errors.items())
         result.success = not failures
-        if self._nominal_volume > 0:
+        if result.status == "PASS":
+            result.same_topology = self._read_topology() == self._topology
+        if failures:
+            # La feature que falla conserva el Shape de una variacion anterior
+            result.volume = 0.0
+        elif self._nominal_volume > 0:
             result.volume_change_pct = (
                 (result.volume - self._nominal_volume)
                 / self._nominal_volume * 100
@@ -318,11 +367,13 @@ class RobustnessTester:
         # Recompute inicial para revelar errores latentes (ej: Origin
         # no cargado en headless que hace que Sketches attached fallen)
         self.doc.recompute()
+        self._settle_names()
 
         # Registrar features ya invalidos antes de empezar
         self._record_pre_existing_errors()
 
-        self._results = self._find_result_objects()
+        self._results = find_result_objects(self.doc, self._pre_invalid)
+        self._topology = self._read_topology()
         if not self._results:
             raise ValueError("The model has no solid or surface to check.")
         self._nominal_volume = sum(
@@ -331,6 +382,7 @@ class RobustnessTester:
         )
 
         snapshot = self._snapshot(params_map)
+        links = self._read_links()
 
         try:
             for i, variation in enumerate(variations):
@@ -352,9 +404,11 @@ class RobustnessTester:
                 # Cada variacion parte del modelo original, para que el
                 # resultado no dependa de las anteriores.
                 self._restore(snapshot, touched)
+                if result.status != "PASS":
+                    self._repair_links(links)
         finally:
             self._restore(snapshot)
-            self.doc.recompute()
+            self._repair_links(links)
 
         return results
 
@@ -365,6 +419,39 @@ def _shape(obj):
     if shape is None or not hasattr(shape, "isNull") or shape.isNull():
         return None
     return shape
+
+
+def find_result_objects(doc, exclude=()):
+    """
+    Localiza las piezas finales del modelo: objetos con solidos que
+    ningun otro solido consume. Un sketch o un plano suelto no cuenta.
+    Si no hay solidos, usa las superficies y mide su area.
+
+    Returns:
+        dict {nombre: (medida, valor)}, con medida "Volume" o "Area".
+    """
+    for elements, measure in (("Solids", "Volume"), ("Faces", "Area")):
+        names = {
+            obj.Name for obj in doc.Objects
+            if _shape(obj) is not None and getattr(_shape(obj), elements)
+            and obj.Name not in exclude
+            and not any(obj.isDerivedFrom(t) for t in REFERENCE_TYPES)
+        }
+        finals = [
+            name for name in names
+            if not any(user.Name in names and user.Document == doc
+                       for user in doc.getObject(name).InList)
+        ]
+        if finals:
+            return {name: (measure, getattr(_shape(doc.getObject(name)), measure))
+                    for name in finals}
+    return {}
+
+
+def count_topology(shape):
+    """(solidos, caras, aristas, vertices) de un Shape."""
+    return (len(shape.Solids), len(shape.Faces),
+            len(shape.Edges), len(shape.Vertexes))
 
 
 def _same(a, b):

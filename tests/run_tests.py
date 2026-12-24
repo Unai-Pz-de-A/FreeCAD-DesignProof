@@ -28,11 +28,12 @@ from FreeCAD import Vector as V  # noqa: E402
 from freecad.DesignProof.core import dependency_analyzer as da  # noqa: E402
 from freecad.DesignProof.core.parameter_detector import detect_parameters  # noqa: E402
 from freecad.DesignProof.core.recompute_tester import (  # noqa: E402
-    RobustnessTester, run_on_copy,
+    RobustnessTester, VariationResult, find_result_objects, run_on_copy,
 )
+from freecad.DesignProof.core import report_generator as rg  # noqa: E402
 from freecad.DesignProof.core.variation_engine import (  # noqa: E402
-    MAX_VARIATIONS, ParameterRange, default_range, estimate_space_size,
-    generate_variations,
+    LEVELS, MAX_VARIATIONS, ParameterRange, default_range, estimate_space_size,
+    _two_level_design, generate_variations,
 )
 
 C = Sketcher.Constraint
@@ -237,7 +238,7 @@ class ModelTest(unittest.TestCase):
         cut.Base, cut.Tool = a, b
         b.Length = 5
         self.box()
-        found = RobustnessTester(self.doc)._find_result_objects()
+        found = find_result_objects(self.doc)
         self.assertEqual(set(found), {"Body", "CutAB"})
 
     def test_model_without_shape(self):
@@ -248,7 +249,7 @@ class ModelTest(unittest.TestCase):
         self.doc.addObject("Part::Plane", "Plane")
         self.body.newObject("PartDesign::Plane", "Datum")
         self.doc.recompute()
-        found = RobustnessTester(self.doc)._find_result_objects()
+        found = find_result_objects(self.doc)
         self.assertEqual(set(found), {"Plane"})
         result, = run_on_copy(self.doc, [{}], {})
         self.assertEqual(result.status, "PASS")
@@ -273,7 +274,76 @@ class ModelTest(unittest.TestCase):
             callback=lambda *a: testers[0].cancel(), on_start=testers.append)
         self.assertEqual(len(results), 1)
 
+    def test_topology_change_is_reported(self):
+        self.box()
+        cut = self.body.newObject("Sketcher::SketchObject", "Cut")
+        cut.addGeometry(Part.Circle(V(15, 5, 0), V(0, 0, 1), 2), False)
+        self.feature("Pocket", Profile=cut, Type="ThroughAll", Midplane=True)
+        self.doc.recompute()
+        # Con 16 mm de ancho el taladro se sale de la pieza y queda abierto
+        same, broken = self.run_values(f"Sketch.{self.width}", 22, 16)
+        self.assertEqual((same.status, broken.status), ("PASS", "PASS"))
+        self.assertTrue(same.same_topology)
+        self.assertFalse(broken.same_topology)
+
+    def test_edge_references_survive_and_recover(self):
+        pad = self.box()
+        self.feature("Fillet", Base=(pad, ["Edge1"]), Radius=4)
+        self.doc.recompute()
+        # Recien creado, sin plugin, este cambio rompe el Fillet en FreeCAD 1.1
+        first, = self.run_values("Pad.Length", 5.05)
+        self.assertEqual(first.status, "PASS", first.failed_features)
+        # La arista desaparece con ancho 0 y debe volver en la siguiente
+        pid = f"Sketch.{self.width}"
+        gone, back, wide = self.run_values(pid, 0, 20, 26)
+        self.assertEqual([r.status for r in (gone, back, wide)],
+                         ["FAIL", "PASS", "PASS"])
+        self.assertAlmostEqual(back.volume, self.body.Shape.Volume, 4)
+        self.assertAlmostEqual(wide.volume - back.volume, 6 * 10 * 5, 4)
+
+    def test_order_does_not_change_results(self):
+        pad = self.box()
+        self.feature("Fillet", Base=(pad, ["Edge1", "Edge5"]), Radius=4)
+        self.doc.recompute()
+        params = self.params()
+        nominal = {pid: p.value for pid, p in params.items()}
+        ranges = [ParameterRange(p.id, 1, 2, 5, p.unit) for p in params.values()]
+        variations = generate_variations(ranges, "levels", nominal_values=nominal)
+        forward = run_on_copy(self.doc, variations, params)
+        backward = run_on_copy(self.doc, variations[::-1], params)[::-1]
+        self.assertEqual([(r.status, round(r.volume, 3)) for r in forward],
+                         [(r.status, round(r.volume, 3)) for r in backward])
+
+    def test_robustness_curve(self):
+        pad = self.box()
+        self.feature("Fillet", Base=(pad, ["Edge1"]), Radius=4)
+        self.doc.recompute()
+        params = self.params()
+        nominal = {pid: p.value for pid, p in params.items()}
+        ranges = [ParameterRange(p.id, 1, 2, 5, p.unit) for p in params.values()]
+        variations = generate_variations(ranges, "levels", nominal_values=nominal)
+        results = run_on_copy(self.doc, variations, params)
+        curve = rg.success_by_level(results)
+        self.assertEqual(list(curve), list(LEVELS))
+        self.assertEqual(curve[1], 100)
+        self.assertLess(curve[80], 100)
+        self.assertGreater(rg.parameter_effects(results)["Fillet.Radius"], 0)
+        with tempfile.TemporaryDirectory() as folder:
+            report = rg.generate_report(results, params, folder)
+            with open(report["summary"], encoding="utf-8") as f:
+                self.assertIn("Robustness curve", f.read())
+
     # --- Metricas ---
+
+    def test_geometry_and_sketch_metrics(self):
+        self.box()
+        metrics = da.analyze_dependencies(self.doc)["metrics"]
+        self.assertEqual(
+            (metrics["faces"], metrics["edges"], metrics["vertices"]), (6, 12, 8))
+        self.assertEqual(metrics["under_constrained_sketches"], 0)
+        self.sketch.delConstraint(self.height)
+        self.doc.recompute()
+        self.assertEqual(da.under_constrained_sketches(self.doc), {"Sketch": 1})
 
     def test_metrics_ignore_origin(self):
         self.box()
@@ -290,6 +360,63 @@ class PureTest(unittest.TestCase):
         for user, dep in ("BA", "CB", "DC", "DA"):
             graph.add_edge(user, dep)
         self.assertEqual(da.max_depth(graph), 3)
+
+    def test_cyclomatic_complexity(self):
+        chain = da.DependencyGraph()
+        for name in "ABC":
+            chain.add_node(name, "x", name)
+        chain.add_edge("B", "A")
+        chain.add_edge("C", "B")
+        self.assertEqual(da.cyclomatic_complexity(chain), 1)
+        chain.add_edge("C", "A")
+        self.assertEqual(da.cyclomatic_complexity(chain), 2)
+        chain.add_node("D", "x", "D")  # Segunda salida
+        chain.add_edge("D", "A")
+        self.assertEqual(da.cyclomatic_complexity(chain), 3)
+
+    def test_combinations_include_nominal_once(self):
+        ranges = [ParameterRange("a", 5, 15, 3), ParameterRange("b", 1, 2, 2)]
+        inside = generate_variations(
+            ranges, "factorial", nominal_values={"a": 10, "b": 1, "c": 3})
+        outside = generate_variations(
+            ranges, "factorial", nominal_values={"a": 10, "b": 1.5})
+        self.assertEqual((len(inside), len(outside)), (6, 7))
+        self.assertEqual(sum("_nominal" in v for v in inside), 1)
+
+    def test_two_level_design(self):
+        self.assertEqual([len(_two_level_design(n)) for n in (1, 3, 7, 16, 127, 128)],
+                         [2, 8, 128, 128, 128, 256])
+        for factors in (3, 16, 40):
+            rows = [[1 if x else -1 for x in row] for row in _two_level_design(factors)]
+            columns = list(zip(*rows))
+            for i, a in enumerate(columns):
+                self.assertEqual(sum(a), 0)
+                for b in columns[:i]:
+                    self.assertEqual(sum(x * y for x, y in zip(a, b)), 0)
+        # Resolucion IV con 16 factores: ningun producto de dos es otro factor
+        for i, a in enumerate(columns[:16]):
+            for b in columns[:i]:
+                self.assertNotIn(tuple(x * y for x, y in zip(a, b)), columns[:16])
+
+    def test_level_variations(self):
+        ranges = [ParameterRange(p, 1, 2, 5) for p in "abc"]
+        variations = generate_variations(
+            ranges, "levels", nominal_values={"a": 10, "b": -4, "c": 0})
+        self.assertEqual(len(variations), 1 + len(LEVELS) * 4)
+        at_30 = [(v["a"], v["b"]) for v in variations if v.get("_level") == 30]
+        self.assertEqual(set(at_30), {(7, -5.2), (7, -2.8), (13, -5.2), (13, -2.8)})
+
+    def test_robust_range_stops_at_first_failure(self):
+        def result(value, ok, nominal=False):
+            values = {"a": value, "_nominal": nominal}
+            if not nominal:
+                values["_varied_param"] = "a"
+            r = VariationResult(0, values)
+            r.success = r.shape_valid = ok
+            return r
+        results = [result(10, True, nominal=True), result(6, True), result(8, False),
+                   result(12, True), result(14, False)]
+        self.assertEqual(rg.robust_ranges(results), {"a": (10, 12, 6, 14)})
 
     def test_default_range(self):
         self.assertEqual(default_range(10), (7, 13))

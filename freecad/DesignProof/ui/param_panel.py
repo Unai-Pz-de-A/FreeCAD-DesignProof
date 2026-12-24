@@ -16,7 +16,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.parameter_detector import detect_parameters
 from ..core.variation_engine import (
-    MAX_VARIATIONS, ParameterRange, default_range, estimate_space_size
+    LEVELS, MAX_VARIATIONS, ParameterRange, default_range, estimate_space_size
 )
 
 # 2: angles in degrees. Version 1 files stored radians labelled as degrees.
@@ -56,7 +56,8 @@ class ParameterPanel:
         mode_layout = QtWidgets.QHBoxLayout()
         mode_layout.addWidget(QtWidgets.QLabel("Mode:"))
         self.mode_combo = QtWidgets.QComboBox()
-        self.mode_combo.addItems(["OAT (One-at-a-Time)", "Full Factorial", "Random Sampling"])
+        self.mode_combo.addItems(["OAT (One-at-a-Time)", "Full Factorial", "Random Sampling",
+                                  "Robustness Curve"])
         self.mode_combo.currentIndexChanged.connect(self._update_estimate)
         mode_layout.addWidget(self.mode_combo)
         layout.addLayout(mode_layout)
@@ -70,6 +71,15 @@ class ParameterPanel:
         self.samples_spin.valueChanged.connect(self._update_estimate)
         self.samples_layout.addWidget(self.samples_spin)
         layout.addLayout(self.samples_layout)
+
+        self.mode_note = QtWidgets.QLabel(
+            "Varies all the parameters at once by "
+            + ", ".join(f"+/-{level}%" for level in LEVELS)
+            + " (angles: half that figure, in degrees). Min, Max and Steps are ignored."
+        )
+        self.mode_note.setWordWrap(True)
+        self.mode_note.setVisible(False)
+        layout.addWidget(self.mode_note)
 
         # Estimate label
         self.estimate_label = QtWidgets.QLabel("")
@@ -168,7 +178,7 @@ class ParameterPanel:
     def _get_mode(self):
         """Return the selected mode string."""
         idx = self.mode_combo.currentIndex()
-        return ["oat", "factorial", "random"][idx]
+        return ["oat", "factorial", "random", "levels"][idx]
 
     def _update_estimate(self, *args):
         """Update the variation count estimate."""
@@ -190,6 +200,7 @@ class ParameterPanel:
             f"Variations: {size} | Est. time: ~{time_str}"
             f"</span>"
         )
+        self.mode_note.setVisible(mode == "levels")
         self._update_samples_visibility()
 
     def _update_samples_visibility(self):
@@ -247,7 +258,7 @@ class ParameterPanel:
             config = json.load(f)
 
         # Apply mode
-        modes = {"oat": 0, "factorial": 1, "random": 2}
+        modes = {"oat": 0, "factorial": 1, "random": 2, "levels": 3}
         self.mode_combo.setCurrentIndex(modes.get(config.get("mode", "oat"), 0))
         self.samples_spin.setValue(config.get("n_samples", 100))
 

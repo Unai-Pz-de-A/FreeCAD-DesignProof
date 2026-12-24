@@ -78,8 +78,7 @@ def run_analysis_dialog(ranges=None, params_map=None, mode="oat",
         progress.setValue(index + 1)
         status = result.status
         label = f"[{index+1}/{total}] {status}"
-        if result.varied_param:
-            label += f" ({result.varied_param})"
+        label += f" ({result.label.strip('()')})"
         progress.setLabelText(label)
         QtWidgets.QApplication.processEvents()
         if live_view:
@@ -147,24 +146,71 @@ def run_analysis_dialog(ranges=None, params_map=None, mode="oat",
     _show_results(results, params_map, metrics, report)
 
 
+TOPOLOGY_HELP = (
+    "A variation can regenerate without errors and still lose the design intent.\n"
+    "A different number of faces, edges or vertices is a hint, not a proof:\n"
+    "review those variations, and keep in mind that not every loss of design\n"
+    "intent changes the topology."
+)
+
+
+def _table(headers, rows):
+    """Read-only table from a list of rows of text."""
+    table = QtWidgets.QTableWidget(len(rows), len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+    table.horizontalHeader().setStretchLastSection(True)
+    for i, row in enumerate(rows):
+        for j, text in enumerate(row):
+            table.setItem(i, j, QtWidgets.QTableWidgetItem(str(text)))
+    table.resizeColumnsToContents()
+    return table
+
+
+def _robustness_tab(summary, params_map):
+    """Tab with the results that depend on the variation mode."""
+    tab = QtWidgets.QWidget()
+    layout = QtWidgets.QVBoxLayout(tab)
+
+    def label(pid):
+        return params_map[pid].label if pid in params_map else pid
+
+    if summary["success_by_level"]:
+        layout.addWidget(QtWidgets.QLabel(
+            "<b>Robustness curve:</b> all parameters varied at once"))
+        layout.addWidget(_table(
+            ["Variation", "Success rate"],
+            [(f"+/-{level}%", f"{rate:.1f}%")
+             for level, rate in summary["success_by_level"].items()]))
+
+    if summary["robust_ranges"]:
+        layout.addWidget(QtWidgets.QLabel(
+            "<b>Robust range:</b> values around the original that all pass"))
+        layout.addWidget(_table(
+            ["Parameter", "Robust from", "Robust to", "Tested range"],
+            [(label(pid), f"{low:g}", f"{high:g}", f"{t_low:g} to {t_high:g}")
+             for pid, (low, high, t_low, t_high)
+             in summary["robust_ranges"].items()]))
+
+    if summary["param_effects"]:
+        layout.addWidget(QtWidgets.QLabel(
+            "<b>Parameter effect:</b> change in success rate between the best "
+            "and worst value"))
+        layout.addWidget(_table(
+            ["Parameter", "Effect (points)"],
+            [(label(pid), f"{effect:.1f}") for pid, effect in sorted(
+                summary["param_effects"].items(), key=lambda x: -x[1])]))
+    return tab
+
+
 def _show_results(results, params_map, metrics, report):
     """Display results in a dialog."""
-    total = len(results)
-    passed = sum(1 for r in results if r.status == "PASS")
-    failed = sum(1 for r in results if r.status == "FAIL")
-    warnings = sum(1 for r in results if r.status == "WARNING")
-    rate = passed / total * 100 if total > 0 else 0
-
-    if rate >= 90:
-        rating, color = "EXCELLENT", "#2E7D32"
-    elif rate >= 70:
-        rating, color = "GOOD", "#558B2F"
-    elif rate >= 50:
-        rating, color = "MODERATE", "#E65100"
-    elif rate >= 25:
-        rating, color = "POOR", "#BF360C"
-    else:
-        rating, color = "CRITICAL", "#B71C1C"
+    summary = report["summary_data"]
+    total, passed = summary["total"], summary["passed"]
+    failed, warnings = summary["failed"], summary["warnings"]
+    rate, rating = summary["success_rate"], summary["rating"]
+    color = {"EXCELLENT": "#2E7D32", "GOOD": "#558B2F", "MODERATE": "#E65100",
+             "POOR": "#BF360C", "CRITICAL": "#B71C1C"}[rating]
 
     dlg = QtWidgets.QDialog(Gui.getMainWindow())
     dlg.setWindowTitle("Robustness Analysis Results")
@@ -177,10 +223,12 @@ def _show_results(results, params_map, metrics, report):
         <h2>Robustness: <span style="color:{color}">{rating}</span></h2>
         <h3 style="color:{color}">{rate:.1f}%</h3>
         <p>Passed: {passed} | Failed: {failed} | Warnings: {warnings} | Total: {total}</p>
+        <p>Same topology as the original: {summary['same_topology']} of {passed} passed</p>
     </div>
     """
     summary_label = QtWidgets.QLabel(summary_html)
     summary_label.setAlignment(QtCore.Qt.AlignCenter)
+    summary_label.setToolTip(TOPOLOGY_HELP)
     layout.addWidget(summary_label)
 
     # Tabs for details
@@ -193,9 +241,9 @@ def _show_results(results, params_map, metrics, report):
 
     results_table = QtWidgets.QTableWidget()
     results_table.setRowCount(len(results))
-    results_table.setColumnCount(5)
+    results_table.setColumnCount(6)
     results_table.setHorizontalHeaderLabels([
-        "Index", "Status", "Varied Param", "Volume", "Failed Features"
+        "Index", "Status", "Varied Param", "Volume", "Topology", "Failed Features"
     ])
     results_table.setAlternatingRowColors(True)
     results_table.horizontalHeader().setStretchLastSection(True)
@@ -212,20 +260,29 @@ def _show_results(results, params_map, metrics, report):
             status_item.setBackground(QtGui.QColor(255, 255, 200))
         results_table.setItem(i, 1, status_item)
 
-        varied = r.varied_param or "(nominal)"
-        results_table.setItem(i, 2, QtWidgets.QTableWidgetItem(varied))
-        results_table.setItem(i, 3, QtWidgets.QTableWidgetItem(f"{r.volume:.0f}"))
+        results_table.setItem(i, 2, QtWidgets.QTableWidgetItem(r.label))
+        volume = "" if r.status == "FAIL" else f"{r.volume:.0f}"
+        results_table.setItem(i, 3, QtWidgets.QTableWidgetItem(volume))
 
         feats = ", ".join(dict.fromkeys(n for n, _ in r.failed_features))
         if r.error_message:
             feats = f"{feats} ({r.error_message})" if feats else r.error_message
-        results_table.setItem(i, 4, QtWidgets.QTableWidgetItem(feats))
+        results_table.setItem(i, 5, QtWidgets.QTableWidgetItem(feats))
+
+        topology = {True: "same", False: "changed", None: ""}[r.same_topology]
+        topology_item = QtWidgets.QTableWidgetItem(topology)
+        if r.same_topology is False:
+            topology_item.setBackground(QtGui.QColor(255, 255, 200))
+            topology_item.setToolTip(TOPOLOGY_HELP)
+        results_table.setItem(i, 4, topology_item)
 
     results_table.resizeColumnsToContents()
     results_layout.addWidget(results_table)
     tabs.addTab(results_tab, "Variations")
 
-    # Tab 2: Failure analysis
+    tabs.addTab(_robustness_tab(summary, params_map), "Robustness")
+
+    # Tab 3: Failure analysis
     fail_tab = QtWidgets.QWidget()
     fail_layout = QtWidgets.QVBoxLayout(fail_tab)
 
@@ -279,7 +336,7 @@ def _show_results(results, params_map, metrics, report):
 
     tabs.addTab(fail_tab, "Failure Analysis")
 
-    # Tab 3: Metrics
+    # Tab 4: Metrics
     metrics_tab = QtWidgets.QWidget()
     metrics_layout = QtWidgets.QVBoxLayout(metrics_tab)
     metrics_table = QtWidgets.QTableWidget()

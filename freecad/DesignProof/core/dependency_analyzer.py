@@ -6,14 +6,22 @@ Dependency Analyzer
 Construye el grafo de dependencias de un modelo FreeCAD
 y calcula metricas de complejidad.
 
-Metricas implementadas (basadas en Contero et al. 2023,
-Johnson et al. 2018, Davis 2014):
-
 Nivel 1 (basicas):
-  - Feature count, Edge count, Average degree
+  - Feature count, Edge count, Average degree (2E/N)
 
 Nivel 2 (estructura):
-  - Max depth, Cyclomatic complexity, Graph density
+  - Max depth, Cyclomatic complexity (Davis 2014), Graph density,
+    Degree entropy
+
+Geometria (Camba et al. 2016, Aranburu et al. 2022):
+  - Caras, aristas y vertices de las piezas finales
+
+Sketches (Company et al. 2025, Nerenst et al. 2023):
+  - Sketches sin restringir del todo y sus grados de libertad
+
+Aranburu et al. (2022) publican ademas "Li entropy", "average node
+connectivity" y complejidad de Kolmogorov, pero no dan sus formulas. Los
+valores de aqui no son comparables con los de su Tabla 2.
 
 Uso:
     from dependency_analyzer import analyze_dependencies
@@ -23,6 +31,8 @@ Uso:
 import FreeCAD as App
 import math
 from collections import deque, defaultdict
+
+from .recompute_tester import count_topology, find_result_objects
 
 
 # Ejes y planos que FreeCAD crea solo en cada Body o Part. No son
@@ -96,7 +106,7 @@ def build_graph(doc=None):
     for obj in doc.Objects:
         # OutList = objetos de los que este depende
         if obj.Name in graph.nodes and hasattr(obj, 'OutList'):
-            for dep in obj.OutList:
+            for dep in dict.fromkeys(obj.OutList):
                 if dep.Document == doc and dep.Name in graph.nodes:
                     graph.add_edge(obj.Name, dep.Name)
 
@@ -285,37 +295,17 @@ def max_depth(graph):
 
 def cyclomatic_complexity(graph):
     """
-    Complejidad ciclomatica de McCabe: M = E - N + 2P.
-    E = aristas, N = nodos, P = componentes conexos.
-    En un arbol puro M = 1; cada referencia cruzada anade 1.
+    Complejidad ciclomatica para modelos parametricos, segun Davis (2014):
+    M = E - N + i + u, con i = entradas (features sin dependencias) y
+    u = salidas (features de las que nada depende).
+
+    Es la formula de McCabe (E - N + 2P) extendida a grafos con varias
+    entradas y salidas. Una cadena lineal vale 1.
     """
-    n = len(graph.nodes)
-    e = len(graph.edges)
-    if n == 0:
+    if not graph.nodes:
         return 0
-
-    # Calcular componentes conexos (grafo no dirigido)
-    visited = set()
-    components = 0
-    for node in graph.nodes:
-        if node in visited:
-            continue
-        components += 1
-        # BFS en ambas direcciones
-        queue = [node]
-        while queue:
-            current = queue.pop(0)
-            if current in visited:
-                continue
-            visited.add(current)
-            for neighbor in graph.dependencies_of(current):
-                if neighbor not in visited:
-                    queue.append(neighbor)
-            for neighbor in graph.dependents_of(current):
-                if neighbor not in visited:
-                    queue.append(neighbor)
-
-    return e - n + 2 * components
+    return (len(graph.edges) - len(graph.nodes)
+            + len(graph.roots) + len(graph.leaves))
 
 
 def graph_density(graph):
@@ -330,10 +320,10 @@ def graph_density(graph):
     return len(graph.edges) / max_edges
 
 
-def li_entropy(graph):
+def degree_entropy(graph):
     """
-    Entropia de Li (basada en grados): mide la heterogeneidad
-    de la estructura de dependencias.
+    Entropia de Shannon de la distribucion de grados: mide la
+    heterogeneidad de la estructura de dependencias, en bits.
 
     H = -sum( (d_i / 2m) * log2(d_i / 2m) )
 
@@ -361,6 +351,42 @@ def li_entropy(graph):
 
 
 # ============================================================
+# GEOMETRIA Y SKETCHES
+# ============================================================
+
+def geometry_metrics(doc):
+    """Caras, aristas y vertices de las piezas finales del modelo."""
+    counts = [count_topology(doc.getObject(name).Shape)
+              for name in find_result_objects(doc)]
+    return {
+        "faces": sum(c[1] for c in counts),
+        "edges": sum(c[2] for c in counts),
+        "vertices": sum(c[3] for c in counts),
+    }
+
+
+def under_constrained_sketches(doc):
+    """Dict {nombre: grados de libertad} de los sketches sin restringir."""
+    return {
+        obj.Name: obj.DoF for obj in doc.Objects
+        if obj.TypeId == "Sketcher::SketchObject"
+        and obj.GeometryCount and not obj.FullyConstrained
+    }
+
+
+def sketch_metrics(doc):
+    """
+    Un sketch con grados de libertad puede deformarse de forma imprevista al
+    cambiar una cota, aunque el modelo regenere sin errores.
+    """
+    loose = under_constrained_sketches(doc)
+    return {
+        "under_constrained_sketches": len(loose),
+        "sketch_free_dof": sum(loose.values()),
+    }
+
+
+# ============================================================
 # ANALISIS COMPLETO
 # ============================================================
 
@@ -383,8 +409,10 @@ def analyze_dependencies(doc=None):
         "max_depth": max_depth(graph),
         "cyclomatic_complexity": cyclomatic_complexity(graph),
         "graph_density": round(graph_density(graph), 4),
-        "li_entropy": round(li_entropy(graph), 2),
+        "degree_entropy": round(degree_entropy(graph), 2),
     }
+    metrics.update(geometry_metrics(doc or App.ActiveDocument))
+    metrics.update(sketch_metrics(doc or App.ActiveDocument))
 
     return {"metrics": metrics, "graph": graph}
 
@@ -392,13 +420,8 @@ def analyze_dependencies(doc=None):
 def print_metrics(metrics):
     """Imprime las metricas en formato legible."""
     print("\n=== Metricas de Complejidad del Modelo ===")
-    print(f"  Features (nodos):          {metrics['feature_count']}")
-    print(f"  Dependencias (aristas):    {metrics['edge_count']}")
-    print(f"  Grado medio:               {metrics['average_degree']}")
-    print(f"  Profundidad maxima:         {metrics['max_depth']}")
-    print(f"  Complejidad ciclomatica:    {metrics['cyclomatic_complexity']}")
-    print(f"  Densidad del grafo:         {metrics['graph_density']}")
-    print(f"  Entropia de Li:             {metrics['li_entropy']}")
+    for key, value in metrics.items():
+        print(f"  {key.replace('_', ' ').capitalize():30s} {value}")
 
 
 def print_dependency_tree(graph):

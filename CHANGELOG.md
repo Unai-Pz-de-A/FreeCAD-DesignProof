@@ -18,23 +18,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Spreadsheet aliases are now detected and varied, as the README stated.
 - A loose sketch or plane at the end of the tree no longer makes every variation fail. All final parts are checked, not just the last object.
 - Parts that collapse to zero volume are reported as FAIL.
-- Each variation starts from the original geometry, so a failure no longer affects the following ones.
+- Each variation starts from the original geometry, so a failure no longer affects the following ones. Edge references lost in a failure are also restored.
+- Fillets and chamfers could fail because FreeCAD 1.1 renames edges in the first recomputes of a model, not because of the dimension being tested.
+- Failed variations no longer show the volume of a previous shape.
 - The WARNING status (invalid final shape) could never be reported.
 - Max Depth now measures the longest dependency chain.
 - "Open CSV" works on Linux and macOS.
 - The Random Sampling estimate was capped at 100 variations.
+- Combinations of several parameters were labelled "(nominal)", and all their parameters were blamed equally for every failure.
+- README: wrong DOI for Aranburu et al. (2022). The reference to Otto & Mandorli (2024) was removed because no paper with that title is listed in the CAD'24 proceedings.
 - Errors in the task panels with recent PySide6 versions, and when selecting a parameter in Focused Analysis.
 
 ### Added
 
 - Parameters from Groove, Fillet, Chamfer, Hole, Draft and Thickness, the second length of Pad and Pocket, and `LengthRev` of Part extrusions.
 - Limit of 10,000 variations per analysis.
+- Robustness Curve mode, after Nerenst et al. (2023): all parameters at once, from ±1% to ±80%.
+- Robust range of each parameter (OAT) and effect of each parameter on the success rate (other modes).
+- Variations that pass with a different topology from the original are flagged, as a hint that design intent may be lost.
+- Metrics: faces, edges and vertices, and under-constrained sketches with their degrees of freedom.
+- README: Methodology section, with what comes from each paper and what does not.
 - Automated tests: `freecadcmd tests/run_tests.py`.
 
 ### Changed
 
 - Default ranges are now exactly the chosen percentage. The previous minimum margin of 1 mm distorted small dimensions. Angles use a margin in degrees equal to half the percentage in every panel.
 - Dimensions that FreeCAD ignores (e.g. the length of a Through All pocket) or that are driven by an expression are no longer listed.
+- Full Factorial and Random Sampling also test the original model, as in Aranburu et al. (2022).
+- Cyclomatic complexity uses the formula of Davis (2014) for graphs with several inputs and outputs.
+- "Li entropy" is now called "Degree entropy", which is what it calculates.
 - Metrics no longer count origin axes and planes, so their values differ from previous versions.
 - Angle ranges in configuration files saved by previous versions are ignored.
 
