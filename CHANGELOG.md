@@ -26,11 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Failed variations no longer show the volume of a previous shape.
 - The WARNING status (invalid final shape) could never be reported.
 - Max Depth now measures the longest dependency chain.
-- "Open CSV" works on Linux and macOS.
+- The button that opens the CSV file works on Linux and macOS.
 - The Random Sampling estimate was capped at 100 variations.
 - Combinations of several parameters were labelled "(nominal)", and all their parameters were blamed equally for every failure.
 - README: wrong DOI for Aranburu et al. (2022). The reference to Otto & Mandorli (2024) was removed because no paper with that title is listed in the CAD'24 proceedings.
-- Errors in the task panels with recent PySide6 versions, and when selecting a parameter in Focused Analysis.
+- Errors in the task panels with recent PySide6 versions.
 
 ### Added
 
@@ -48,7 +48,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Default ranges are now exactly the chosen percentage. The previous minimum margin of 1 mm distorted small dimensions. Angles use a margin in degrees equal to half the percentage in every panel.
+- New interface. **Test Model** replaces Detect Parameters, Run Analysis and Focused Analysis (commands `DesignProof_DetectParameters`, `DesignProof_RunAnalysis` and `DesignProof_FocusedAnalysis`, now `DesignProof_TestModel`):
+  - Dimensions are grouped by feature, with readable names and a search box. Wrong limits are rejected instead of being left out of the test without notice.
+  - Selecting features before opening the panel tests only those. **Add related** replaces the depth slider of Focused Analysis.
+  - Settings are saved and recovered automatically. Files from previous versions still work.
+  - Kinds of test described by what they are for, and a time estimate measured on the model itself.
+  - Results open with the conclusion and the safe range of each dimension, stay open while you work and select the affected feature in the model.
+  - Colors that can be read in light and dark themes.
+- Dimensions with a value of 0 are not tested unless you check them.
+- Default ranges are now exactly the chosen percentage. The previous minimum margin of 1 mm distorted small dimensions. Angles use a margin in degrees equal to half the percentage everywhere.
 - Dimensions that FreeCAD ignores (e.g. the length of a Through All pocket) or that are driven by an expression are no longer listed.
 - Full Factorial and Random Sampling also test the original model, as in Aranburu et al. (2022).
 - Cyclomatic complexity uses the formula of Davis (2014) for graphs with several inputs and outputs.

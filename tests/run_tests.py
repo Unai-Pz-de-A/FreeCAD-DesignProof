@@ -26,7 +26,8 @@ import Sketcher  # noqa: E402
 from FreeCAD import Vector as V  # noqa: E402
 
 from freecad.DesignProof.core import dependency_analyzer as da  # noqa: E402
-from freecad.DesignProof.core.parameter_detector import detect_parameters  # noqa: E402
+from freecad.DesignProof.core.parameter_detector import (  # noqa: E402
+    detect_parameters, readable_name)
 from freecad.DesignProof.core.recompute_tester import (  # noqa: E402
     RobustnessTester, VariationResult, find_result_objects, run_on_copy,
 )
@@ -160,6 +161,24 @@ class ModelTest(unittest.TestCase):
         result, = self.run_values("Revolution.Angle", 90)
         self.assertEqual(result.status, "PASS", result.error_message)
         self.assertAlmostEqual(result.volume, full / 4, 3)
+
+    def test_readable_names(self):
+        pad = self.box()
+        pad.SideType = "Two sides"
+        self.sketch.renameConstraint(self.height, "Alto")
+        sheet = self.doc.addObject("Spreadsheet::Sheet", "Sheet")
+        sheet.set("A1", "5")
+        sheet.setAlias("A1", "grosor")
+        self.doc.recompute()
+        pad.setExpression("Length", "Sheet.grosor")
+        self.doc.recompute()
+        names = {pid: readable_name(p, self.doc) for pid, p in self.params().items()}
+        self.assertEqual(names, {
+            f"Sketch.{self.width}": f"Horizontal distance ({self.width + 1})",
+            f"Sketch.{self.height}": "Alto",
+            "Pad.Length2": "Length, second side",
+            "Sheet.grosor": "grosor",
+        })
 
     def test_only_active_properties(self):
         pad = self.box()
@@ -395,7 +414,7 @@ class ModelTest(unittest.TestCase):
         moved, lost = self.run_values(f"Hole.{x}", 10, 40)
         self.assertEqual((moved.status, moved.lost_features), ("PASS", []))
         self.assertEqual((lost.status, lost.lost_features), ("PASS", ["Pocket"]))
-        self.assertEqual(rg._compute_summary([moved, lost])["lost_features"],
+        self.assertEqual(rg.summarize([moved, lost])["lost_features"],
                          {"Pocket": 1})
 
     def test_groups_and_drawings_are_not_the_part(self):
@@ -413,7 +432,7 @@ class ModelTest(unittest.TestCase):
         self.doc.recompute()
         results = self.run_values("Pad.Length", 6)
         self.assertEqual(results.pre_invalid, ["Fillet"])
-        summary = rg._compute_summary(results)
+        summary = rg.summarize(results)
         self.assertIn("already failed", rg.generate_summary_text(summary))
         self.assertIsNotNone(loose)
 

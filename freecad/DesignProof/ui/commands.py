@@ -13,41 +13,23 @@ import FreeCADGui as Gui
 from ..resources import asIcon
 
 
-class CmdDetectParameters:
-    """Command: Detect and configure parameters for robustness analysis."""
-
-    def GetResources(self):
-        return {
-            "Pixmap": asIcon("detect_params"),
-            "MenuText": "Detect Parameters",
-            "ToolTip": "Scan model for dimensional parameters and configure variation ranges",
-        }
-
-    def IsActive(self):
-        return App.ActiveDocument is not None
-
-    def Activated(self):
-        from .param_panel import ParameterPanel
-        panel = ParameterPanel()
-        Gui.Control.showDialog(panel)
-
-
-class CmdRunAnalysis:
-    """Command: Run robustness analysis on the active model."""
+class CmdTestModel:
+    """Command: Choose what to vary and test the model."""
 
     def GetResources(self):
         return {
             "Pixmap": asIcon("run_analysis"),
-            "MenuText": "Run Analysis",
-            "ToolTip": "Execute parameter variation test and generate robustness report",
+            "MenuText": "Test Model",
+            "ToolTip": "Change the dimensions of the model and find out which "
+                       "ones break it.\nSelect some features first to test only those.",
         }
 
     def IsActive(self):
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None and not Gui.Control.activeDialog()
 
     def Activated(self):
-        from .analysis_dialog import run_analysis_dialog
-        run_analysis_dialog()
+        from .param_panel import show_panel
+        show_panel()
 
 
 class CmdModelMetrics:
@@ -57,7 +39,8 @@ class CmdModelMetrics:
         return {
             "Pixmap": asIcon("metrics"),
             "MenuText": "Model Metrics",
-            "ToolTip": "Analyze feature dependencies and compute complexity metrics",
+            "ToolTip": "See how complex the model is and which sketches are "
+                       "not fully constrained",
         }
 
     def IsActive(self):
@@ -66,22 +49,3 @@ class CmdModelMetrics:
     def Activated(self):
         from .metrics_dialog import show_metrics_dialog
         show_metrics_dialog()
-
-
-class CmdFocusedAnalysis:
-    """Command: Focused robustness analysis on selected parameters."""
-
-    def GetResources(self):
-        return {
-            "Pixmap": asIcon("focused_analysis"),
-            "MenuText": "Focused Analysis",
-            "ToolTip": "Analyze robustness of selected parameters with dependency-aware variations",
-        }
-
-    def IsActive(self):
-        return App.ActiveDocument is not None
-
-    def Activated(self):
-        from .focused_panel import FocusedAnalysisPanel
-        panel = FocusedAnalysisPanel()
-        Gui.Control.showDialog(panel)

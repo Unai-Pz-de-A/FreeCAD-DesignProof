@@ -1,94 +1,76 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # SPDX-FileNotice: Part of the DesignProof addon.
 """
-Analysis Dialog
-===============
-Progress dialog during robustness analysis,
-followed by a results display.
+Test run and results
+====================
+Runs the test with a progress dialog and shows the results: first the
+conclusion, then what limits the model, and the individual tests at the end.
 """
 
 import os
+import time
+
 import FreeCAD as App
 import FreeCADGui as Gui
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..core.parameter_detector import detect_parameters
-from ..core.variation_engine import (
-    ParameterRange, default_range, generate_variations
-)
-from ..core.recompute_tester import run_on_copy
 from ..core.dependency_analyzer import analyze_dependencies
-from ..core.report_generator import generate_report
+from ..core.parameter_detector import readable_name
+from ..core.recompute_tester import run_on_copy
+from ..core.report_generator import generate_report, summarize
+from ..core.variation_engine import generate_variations
+from .common import (
+    COLORS, STATUS_NAMES, Bar, RangePlot, cell, clear_selection, dot_icon,
+    duration, heading, note, number, object_label, plural, select_object, table
+)
+
+RATING_NAMES = {
+    "EXCELLENT": "Excellent", "GOOD": "Good", "MODERATE": "Moderate",
+    "POOR": "Poor", "CRITICAL": "Critical",
+}
+
+SHAPE_HELP = (
+    "The part regenerates, but with a different number of faces, edges or "
+    "vertices.\nIt may no longer be the part you intended: check it.\n"
+    "Not every loss of design intent changes these numbers."
+)
 
 
-def run_analysis_dialog(ranges=None, params_map=None, mode="oat",
-                        n_samples=100, nominal_values=None,
-                        live_view=False):
+def run_analysis(doc, ranges, params_map, mode, n_samples, nominal_values,
+                 live_view=False):
     """
-    Main entry point: runs analysis with a progress dialog,
-    then shows results.
+    Test the model with a progress dialog and open the results.
 
-    Args:
-        live_view: If True, update 3D view after each variation (slower).
+    Returns:
+        Seconds per variation, or None if there are no results.
     """
-    doc = App.ActiveDocument
-    if doc is None:
-        QtWidgets.QMessageBox.warning(None, "Error", "No active document.")
-        return
-
-    # If called directly (not from param_panel), auto-detect everything
-    if ranges is None:
-        params = detect_parameters(doc)
-        if not params:
-            QtWidgets.QMessageBox.warning(None, "Error", "No parameters found.")
-            return
-        params_map = {p.id: p for p in params}
-        ranges = []
-        for p in params:
-            if p.unit == "deg" and p.value == 0:
-                continue
-            mn, mx = default_range(p.value, p.unit)
-            ranges.append(ParameterRange(p.id, mn, mx, steps=5, unit=p.unit))
-        nominal_values = {p.id: p.value for p in params
-                         if p.id in {r.param_id for r in ranges}}
-
-    # Generate variations
     try:
-        variations = generate_variations(ranges, mode=mode,
-                                         n_samples=n_samples,
-                                         nominal_values=nominal_values)
+        variations = generate_variations(
+            ranges, mode=mode, n_samples=n_samples,
+            nominal_values=nominal_values)
     except ValueError as exc:
-        QtWidgets.QMessageBox.warning(None, "Too many variations", str(exc))
-        return
+        QtWidgets.QMessageBox.warning(
+            Gui.getMainWindow(), "The test cannot start", str(exc))
+        return None
 
-    # Progress dialog
+    names = {}  # {param_id: (feature label, dimension, feature name, unit)}
+    for r in ranges:
+        param = params_map[r.param_id]
+        names[r.param_id] = (object_label(doc, param.source_name),
+                             readable_name(param, doc), param.source_name,
+                             param.unit)
+
     progress = QtWidgets.QProgressDialog(
-        "Running robustness analysis...", "Cancel", 0, len(variations)
-    )
-    progress.setWindowTitle("Robustness Analysis")
+        "Preparing the model...", "Stop", 0, len(variations),
+        Gui.getMainWindow())
+    progress.setWindowTitle("Testing the model")
     progress.setWindowModality(QtCore.Qt.WindowModal)
+    progress.setMinimumWidth(420)
     progress.setMinimumDuration(0)
     progress.setValue(0)
 
-    # Run the test on a temporary copy: the user's document is not modified
-    testers = []
-
-    def callback(index, total, result):
-        progress.setValue(index + 1)
-        status = result.status
-        label = f"[{index+1}/{total}] {status}"
-        label += f" ({result.label.strip('()')})"
-        progress.setLabelText(label)
-        QtWidgets.QApplication.processEvents()
-        if live_view:
-            Gui.updateGui()
-            try:
-                Gui.ActiveDocument.ActiveView.redraw()
-            except Exception:
-                pass
-        if progress.wasCanceled():
-            testers[0].cancel()
+    testers, started, failures = [], [], []
 
     def on_prepare(step):
         progress.setLabelText(f"Preparing the model (pass {step})...")
@@ -100,294 +82,382 @@ def run_analysis_dialog(ranges=None, params_map=None, mode="oat",
         testers.append(tester)
         tester.on_prepare = on_prepare
 
+    def on_result(index, total, result):
+        if not started:
+            started.append(time.monotonic())
+        if result.status != "PASS":
+            failures.append(result)
+        text = f"Test {index + 1:,} of {total:,}"
+        if index >= 3:
+            speed = (time.monotonic() - started[0]) / index
+            text += f"  \u00b7  about {duration(speed * (total - index - 1))} left"
+        if failures:
+            text += f"\n{plural(len(failures), 'problem')} so far"
+        progress.setLabelText(text)
+        progress.setValue(index + 1)
+        QtWidgets.QApplication.processEvents()
+        if live_view:
+            Gui.updateGui()
+        if progress.wasCanceled():
+            testers[0].cancel()
+
+    begin = time.monotonic()
     try:
-        results = run_on_copy(doc, variations, params_map, callback=callback,
+        results = run_on_copy(doc, variations, params_map, callback=on_result,
                               hidden=not live_view, on_start=on_start)
     except Exception as exc:
-        App.Console.PrintError(f"[DesignProof] Analysis failed: {exc}\n")
-        QtWidgets.QMessageBox.critical(None, "Analysis failed", str(exc))
-        return
+        App.Console.PrintError(f"[DesignProof] Test failed: {exc}\n")
+        QtWidgets.QMessageBox.critical(
+            Gui.getMainWindow(), "The test could not finish", str(exc))
+        return None
     finally:
         progress.close()
+        progress.deleteLater()
+    seconds = (time.monotonic() - begin) / max(len(results), 1)
 
     if not results:
-        QtWidgets.QMessageBox.information(None, "Cancelled", "Analysis was cancelled.")
-        return
+        return None  # Stopped by the user before the first result
 
-    # Compute metrics
-    dep = analyze_dependencies(doc)
-    metrics = dep["metrics"]
-
-    # Generate report files. Prefer the model directory, but fall back to
-    # the user's FreeCAD data dir for read-only example files or protected
-    # locations such as Program Files.
-    model_dir = os.path.dirname(doc.FileName) if doc.FileName else ""
-    preferred_output_dir = os.path.join(model_dir, "results") if model_dir else ""
-
-    report = None
-    output_error = None
-
-    if preferred_output_dir:
-        try:
-            report = generate_report(
-                results, params_map, preferred_output_dir, metrics
-            )
-        except (PermissionError, OSError) as exc:
-            output_error = exc
-
-    if report is None:
-        model_name = (
-            os.path.splitext(os.path.basename(doc.FileName))[0]
-            if doc.FileName else "unsaved_document"
-        )
-        fallback_output_dir = os.path.join(
-            App.getUserAppDataDir(), "DesignProof", "results", model_name
-        )
-        report = generate_report(results, params_map, fallback_output_dir, metrics)
-
-        if output_error is not None:
-            App.Console.PrintWarning(
-                "[DesignProof] Could not write results to model directory: "
-                f"{output_error}\n"
-                f"[DesignProof] Results saved to: {fallback_output_dir}\n"
-            )
-
-    # Show results dialog
-    _show_results(results, params_map, metrics, report)
+    report = _write_report(doc, results, params_map)
+    ResultsDialog(doc, results, names, report, len(variations)).show()
+    return seconds
 
 
-TOPOLOGY_HELP = (
-    "A variation can regenerate without errors and still lose the design intent.\n"
-    "A different number of faces, edges or vertices is a hint, not a proof:\n"
-    "review those variations, and keep in mind that not every loss of design\n"
-    "intent changes the topology.\n"
-    "'No effect' lists the features that no longer add or remove material, such\n"
-    "as a pocket that misses the part."
-)
-
-
-def _table(headers, rows):
-    """Read-only table from a list of rows of text."""
-    table = QtWidgets.QTableWidget(len(rows), len(headers))
-    table.setHorizontalHeaderLabels(headers)
-    table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-    table.horizontalHeader().setStretchLastSection(True)
-    for i, row in enumerate(rows):
-        for j, text in enumerate(row):
-            table.setItem(i, j, QtWidgets.QTableWidgetItem(str(text)))
-    table.resizeColumnsToContents()
-    return table
-
-
-def _robustness_tab(summary, params_map):
-    """Tab with the results that depend on the variation mode."""
-    tab = QtWidgets.QWidget()
-    layout = QtWidgets.QVBoxLayout(tab)
-
-    def label(pid):
-        return params_map[pid].label if pid in params_map else pid
-
-    if summary["success_by_level"]:
-        layout.addWidget(QtWidgets.QLabel(
-            "<b>Robustness curve:</b> all parameters varied at once"))
-        layout.addWidget(_table(
-            ["Variation", "Success rate"],
-            [(f"+/-{level}%", f"{rate:.1f}%")
-             for level, rate in summary["success_by_level"].items()]))
-
-    if summary["robust_ranges"]:
-        layout.addWidget(QtWidgets.QLabel(
-            "<b>Robust range:</b> values around the original that all pass"))
-        layout.addWidget(_table(
-            ["Parameter", "Robust from", "Robust to", "Tested range"],
-            [(label(pid), f"{low:g}", f"{high:g}", f"{t_low:g} to {t_high:g}")
-             for pid, (low, high, t_low, t_high)
-             in summary["robust_ranges"].items()]))
-
-    if summary["param_effects"]:
-        layout.addWidget(QtWidgets.QLabel(
-            "<b>Parameter effect:</b> change in success rate between the best "
-            "and worst value"))
-        layout.addWidget(_table(
-            ["Parameter", "Effect (points)"],
-            [(label(pid), f"{effect:.1f}") for pid, effect in sorted(
-                summary["param_effects"].items(), key=lambda x: -x[1])]))
-    return tab
-
-
-def _show_results(results, params_map, metrics, report):
-    """Display results in a dialog."""
-    summary = report["summary_data"]
-    total, passed = summary["total"], summary["passed"]
-    failed, warnings = summary["failed"], summary["warnings"]
-    rate, rating = summary["success_rate"], summary["rating"]
-    color = {"EXCELLENT": "#2E7D32", "GOOD": "#558B2F", "MODERATE": "#E65100",
-             "POOR": "#BF360C", "CRITICAL": "#B71C1C"}[rating]
-
-    dlg = QtWidgets.QDialog(Gui.getMainWindow())
-    dlg.setWindowTitle("Robustness Analysis Results")
-    dlg.setMinimumSize(800, 600)
-    layout = QtWidgets.QVBoxLayout(dlg)
-
-    # Summary header
-    summary_html = f"""
-    <div style="text-align:center; padding:10px;">
-        <h2>Robustness: <span style="color:{color}">{rating}</span></h2>
-        <h3 style="color:{color}">{rate:.1f}%</h3>
-        <p>Passed: {passed} | Failed: {failed} | Warnings: {warnings} | Total: {total}</p>
-        <p>Same topology as the original: {summary['same_topology']} of {passed} passed</p>
-    </div>
+def _write_report(doc, results, params_map):
     """
-    summary_label = QtWidgets.QLabel(summary_html)
-    summary_label.setAlignment(QtCore.Qt.AlignCenter)
-    summary_label.setToolTip(TOPOLOGY_HELP)
-    layout.addWidget(summary_label)
+    Write the report next to the model or, if that folder is read-only, in
+    the FreeCAD user folder.
+    """
+    folders = []
+    name = "unsaved_document"
+    if doc.FileName:
+        folders.append(os.path.join(os.path.dirname(doc.FileName), "results"))
+        name = os.path.splitext(os.path.basename(doc.FileName))[0]
+    folders.append(os.path.join(
+        App.getUserAppDataDir(), "DesignProof", "results", name))
 
-    if summary["pre_invalid"]:
-        warning = QtWidgets.QLabel(
-            "<b>These features already failed in the original model:</b> "
-            f"{', '.join(summary['pre_invalid'])}.<br>"
-            "Repair them first: the results are not reliable until then.")
-        warning.setWordWrap(True)
-        warning.setStyleSheet(
-            "background:#FFF3CD; color:#664D03; padding:6px;")
-        layout.addWidget(warning)
+    metrics = analyze_dependencies(doc)["metrics"]
+    for folder in folders:
+        try:
+            return generate_report(results, params_map, folder, metrics)
+        except OSError as exc:
+            App.Console.PrintWarning(
+                f"[DesignProof] The report could not be saved in {folder}: "
+                f"{exc}\n")
+    return {"summary_data": summarize(results)}
 
-    # Tabs for details
-    tabs = QtWidgets.QTabWidget()
-    layout.addWidget(tabs)
 
-    # Tab 1: Results table
-    results_tab = QtWidgets.QWidget()
-    results_layout = QtWidgets.QVBoxLayout(results_tab)
+def _has_problem(result):
+    return (result.status != "PASS" or result.same_topology is False
+            or bool(result.lost_features))
 
-    results_table = QtWidgets.QTableWidget()
-    results_table.setRowCount(len(results))
-    results_table.setColumnCount(6)
-    results_table.setHorizontalHeaderLabels([
-        "Index", "Status", "Varied Param", "Volume", "Topology", "Failed Features"
-    ])
-    results_table.setAlternatingRowColors(True)
-    results_table.horizontalHeader().setStretchLastSection(True)
 
-    for i, r in enumerate(results):
-        results_table.setItem(i, 0, QtWidgets.QTableWidgetItem(str(r.index)))
+class ResultsDialog(QtWidgets.QDialog):
+    """Results window. It does not block FreeCAD, so the model can be checked."""
 
-        status_item = QtWidgets.QTableWidgetItem(r.status)
-        if r.status == "PASS":
-            status_item.setBackground(QtGui.QColor(200, 255, 200))
-        elif r.status == "FAIL":
-            status_item.setBackground(QtGui.QColor(255, 200, 200))
-        else:
-            status_item.setBackground(QtGui.QColor(255, 255, 200))
-        results_table.setItem(i, 1, status_item)
+    def __init__(self, doc, results, names, report, planned):
+        super().__init__(Gui.getMainWindow())
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self.setWindowTitle(f"Test results - {doc.Label}")
+        self.resize(820, 620)
+        self.doc_name = doc.Name
+        self.results, self.names = results, names
+        self.summary = report["summary_data"]
+        self.icons = {status: dot_icon(color) for status, color in COLORS.items()}
 
-        results_table.setItem(i, 2, QtWidgets.QTableWidgetItem(r.label))
-        volume = "" if r.status == "FAIL" else f"{r.volume:.0f}"
-        results_table.setItem(i, 3, QtWidgets.QTableWidgetItem(volume))
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 12)
+        self._add_header(layout, planned)
 
-        feats = ", ".join(dict.fromkeys(n for n, _ in r.failed_features))
-        if r.error_message:
-            feats = f"{feats} ({r.error_message})" if feats else r.error_message
-        results_table.setItem(i, 5, QtWidgets.QTableWidgetItem(feats))
+        self.tabs = QtWidgets.QTabWidget()
+        self._add_main_tab()
+        self._add_features_tab(doc)
+        self._add_tests_tab(doc)
+        layout.addWidget(self.tabs, 1)
+        self._add_buttons(layout, report.get("csv"))
 
-        topology = {True: "same", False: "changed", None: ""}[r.same_topology]
-        if r.lost_features:
-            topology += f" (no effect: {', '.join(r.lost_features)})"
-        topology_item = QtWidgets.QTableWidgetItem(topology)
-        if r.same_topology is False:
-            topology_item.setBackground(QtGui.QColor(255, 255, 200))
-            topology_item.setToolTip(TOPOLOGY_HELP)
-        results_table.setItem(i, 4, topology_item)
+    # --- Header ---
 
-    results_table.resizeColumnsToContents()
-    results_layout.addWidget(results_table)
-    tabs.addTab(results_tab, "Variations")
+    def _add_header(self, layout, planned):
+        summary = self.summary
+        rating = RATING_NAMES[summary["rating"]]
+        layout.addWidget(heading(
+            f"{summary['success_rate']:.0f}% of the tests pass  \u00b7  {rating}", 1.7))
+        counts = [(summary["passed"], "PASS"), (summary["warnings"], "WARNING"),
+                  (summary["failed"], "FAIL")]
+        layout.addWidget(Bar(counts))
 
-    tabs.addTab(_robustness_tab(summary, params_map), "Robustness")
+        legend = QtWidgets.QHBoxLayout()
+        legend.setSpacing(6)
+        for count, status in counts:
+            if count:
+                dot = QtWidgets.QLabel()
+                dot.setPixmap(self.icons[status].pixmap(14, 14))
+                legend.addWidget(dot)
+                legend.addWidget(QtWidgets.QLabel(
+                    f"{count:,} {STATUS_NAMES[status].lower()}"))
+                legend.addSpacing(12)
+        legend.addStretch()
+        layout.addLayout(legend)
 
-    # Tab 3: Failure analysis
-    fail_tab = QtWidgets.QWidget()
-    fail_layout = QtWidgets.QVBoxLayout(fail_tab)
+        notes = []
+        if len(self.results) < planned:
+            notes.append(f"You stopped the test after {len(self.results):,} of "
+                         f"{planned:,}, so the results are partial.")
+        if summary["pre_invalid"]:
+            notes.append(
+                "<b>These features already failed in the original model:</b> "
+                f"{', '.join(summary['pre_invalid'])}. Repair them first: the "
+                "results are not reliable until then.")
+        changed = sum(r.status == "PASS" and r.same_topology is False
+                      for r in self.results)
+        if changed:
+            notes.append(f"{plural(changed, 'test')} passed with a different "
+                         "shape. Check that it is still the part you want.")
+        for text in notes:
+            row = QtWidgets.QHBoxLayout()
+            dot = QtWidgets.QLabel()
+            dot.setPixmap(self.icons["WARNING"].pixmap(14, 14))
+            row.addWidget(dot, 0, QtCore.Qt.AlignTop)
+            row.addWidget(note(text), 1)
+            layout.addLayout(row)
 
-    # Parameters causing failures
-    param_fails = {}
-    feature_fails = {}
-    for r in results:
-        if r.status != "FAIL":
-            continue
-        if r.varied_param:
-            param_fails[r.varied_param] = param_fails.get(r.varied_param, 0) + 1
-        for feat, _ in r.failed_features:
-            feature_fails[feat] = feature_fails.get(feat, 0) + 1
+    # --- Tabs ---
 
-    if param_fails:
-        fail_layout.addWidget(QtWidgets.QLabel("<b>Parameters causing failures:</b>"))
-        pf_table = QtWidgets.QTableWidget()
-        pf_table.setRowCount(len(param_fails))
-        pf_table.setColumnCount(3)
-        pf_table.setHorizontalHeaderLabels(["Parameter", "Failures", "% of fails"])
-        pf_table.horizontalHeader().setStretchLastSection(True)
-        for i, (pid, count) in enumerate(
-            sorted(param_fails.items(), key=lambda x: x[1], reverse=True)
-        ):
-            label = params_map[pid].label if pid in params_map else pid
-            pf_table.setItem(i, 0, QtWidgets.QTableWidgetItem(label))
-            pf_table.setItem(i, 1, QtWidgets.QTableWidgetItem(str(count)))
-            pf_table.setItem(i, 2, QtWidgets.QTableWidgetItem(
-                f"{count/failed*100:.0f}%" if failed > 0 else "0%"
-            ))
-        pf_table.resizeColumnsToContents()
-        fail_layout.addWidget(pf_table)
+    def _tab(self, title, text, widget):
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setContentsMargins(10, 10, 10, 10)
+        if text:
+            layout.addWidget(note(text))
+        layout.addWidget(widget, 1)
+        self.tabs.addTab(tab, title)
+        return layout
 
-    if feature_fails:
-        fail_layout.addWidget(QtWidgets.QLabel("<b>Features that fail:</b>"))
-        ff_table = QtWidgets.QTableWidget()
-        ff_table.setRowCount(len(feature_fails))
-        ff_table.setColumnCount(2)
-        ff_table.setHorizontalHeaderLabels(["Feature", "Failure count"])
-        ff_table.horizontalHeader().setStretchLastSection(True)
-        for i, (feat, count) in enumerate(
-            sorted(feature_fails.items(), key=lambda x: x[1], reverse=True)
-        ):
-            ff_table.setItem(i, 0, QtWidgets.QTableWidgetItem(feat))
-            ff_table.setItem(i, 1, QtWidgets.QTableWidgetItem(str(count)))
-        ff_table.resizeColumnsToContents()
-        fail_layout.addWidget(ff_table)
+    def _selectable(self, widget):
+        """Selecting a row shows its feature in the model."""
+        def show():
+            row = widget.currentRow()
+            item = widget.item(row, 0) if row >= 0 else None
+            if item and item.data(QtCore.Qt.UserRole):
+                select_object(self.doc_name, item.data(QtCore.Qt.UserRole))
+                self.finished.connect(clear_selection, QtCore.Qt.UniqueConnection)
+        widget.itemSelectionChanged.connect(show)
+        return widget
 
-    if not param_fails and not feature_fails:
-        fail_layout.addWidget(QtWidgets.QLabel("No failures detected."))
+    def _name_cells(self, pid):
+        feature, name, source, _ = self.names[pid]
+        return cell(name, data=source), cell(feature)
 
-    tabs.addTab(fail_tab, "Failure Analysis")
+    def _add_main_tab(self):
+        """What limits the model. It depends on the kind of test."""
+        if self.summary["success_by_level"]:
+            self._add_levels()
+        if self.summary["param_effects"]:
+            self._add_effects()
+        if any(r.varied_param for r in self.results):
+            self._add_ranges()
 
-    # Tab 4: Metrics
-    metrics_tab = QtWidgets.QWidget()
-    metrics_layout = QtWidgets.QVBoxLayout(metrics_tab)
-    metrics_table = QtWidgets.QTableWidget()
-    metrics_table.setRowCount(len(metrics))
-    metrics_table.setColumnCount(2)
-    metrics_table.setHorizontalHeaderLabels(["Metric", "Value"])
-    metrics_table.horizontalHeader().setStretchLastSection(True)
-    for i, (key, val) in enumerate(metrics.items()):
-        label = key.replace("_", " ").title()
-        metrics_table.setItem(i, 0, QtWidgets.QTableWidgetItem(label))
-        metrics_table.setItem(i, 1, QtWidgets.QTableWidgetItem(str(val)))
-    metrics_table.resizeColumnsToContents()
-    metrics_layout.addWidget(metrics_table)
-    tabs.addTab(metrics_tab, "Model Metrics")
+    def _add_ranges(self):
+        safe = self.summary["robust_ranges"]
+        tests = {}
+        for r in self.results:
+            if r.varied_param:
+                tests.setdefault(r.varied_param, []).append(r)
+        order = sorted(tests, key=lambda pid: -sum(
+            r.status != "PASS" for r in tests[pid]) / len(tests[pid]))
 
-    # Bottom buttons
-    btn_layout = QtWidgets.QHBoxLayout()
-    csv_path = report.get("csv", "")
-    open_csv_btn = QtWidgets.QPushButton(f"Open CSV ({os.path.basename(csv_path)})")
-    open_csv_btn.clicked.connect(
-        lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(csv_path))
-    )
-    btn_layout.addWidget(open_csv_btn)
+        widget = table(["Dimension", "Feature", "Original", "Safe range", "Tested values"], 0)
+        widget.setRowCount(len(order))
+        nominal = next((r for r in self.results if r.is_nominal), None)
+        for row, pid in enumerate(order):
+            name, feature = self._name_cells(pid)
+            widget.setItem(row, 0, name)
+            widget.setItem(row, 1, feature)
+            points = [(r.values[pid], r.status) for r in tests[pid]]
+            original = nominal.values[pid] if nominal else points[0][0]
+            widget.setItem(row, 2, cell(
+                f"{number(original)} {self.names[pid][3]}".strip()))
+            limits = safe.get(pid)
+            if limits is None:
+                text, status = "Unknown", "WARNING"
+            elif limits[0] == limits[1]:
+                text, status = "Only the original", "FAIL"
+            else:
+                text = f"{number(limits[0])} to {number(limits[1])}"
+                status = "PASS" if limits[:2] == limits[2:] else "WARNING"
+            widget.setItem(row, 3, cell(text, icon=self.icons[status]))
+            widget.setCellWidget(row, 4, RangePlot(
+                points, original, limits[:2] if limits else (0, 0)))
+            widget.setRowHeight(row, 30)
+        text = ("Values that can be used without breaking the model, among those "
+                "tested. The dimensions that cause problems come first.")
+        if not safe:
+            text = ("The original model already has problems, so the safe range "
+                    "of each dimension is unknown.")
+        self._tab("Dimensions", text, self._selectable(widget))
 
-    close_btn = QtWidgets.QPushButton("Close")
-    close_btn.clicked.connect(dlg.close)
-    btn_layout.addWidget(close_btn)
-    layout.addLayout(btn_layout)
+    def _add_levels(self):
+        levels = self.summary["success_by_level"]
+        widget = table(["Change", "Tests that pass", ""], 1)
+        widget.setRowCount(len(levels))
+        for row, (level, rate) in enumerate(levels.items()):
+            widget.setItem(row, 0, cell(f"\u00b1{level}%"))
+            widget.setCellWidget(row, 1, _centered(
+                Bar([(rate, "PASS"), (100 - rate, "FAIL")])))
+            widget.setItem(row, 2, cell(f"{rate:.0f}%"))
+            widget.setRowHeight(row, 30)
+        self._tab("How much it withstands",
+                  "All the dimensions change at once, more in each row.", widget)
 
-    dlg.exec()
+    def _add_effects(self):
+        effects = sorted(self.summary["param_effects"].items(),
+                         key=lambda entry: -entry[1])
+        widget = table(["Dimension", "Feature", "Influence", ""], 0)
+        widget.setRowCount(len(effects))
+        for row, (pid, effect) in enumerate(effects):
+            name, feature = self._name_cells(pid)
+            widget.setItem(row, 0, name)
+            widget.setItem(row, 1, feature)
+            widget.setItem(row, 2, cell(f"{effect:.0f} points"))
+            bar = Bar([(effect, "WARNING"), (100 - effect, None)])
+            bar.setMinimumWidth(170)
+            widget.setCellWidget(row, 3, _centered(bar))
+            widget.setRowHeight(row, 30)
+        self._tab("Dimensions",
+                  "How many points the percentage of tests that pass changes "
+                  "between the best and the worst value of each dimension.",
+                  self._selectable(widget))
+
+    def _add_features_tab(self, doc):
+        failed, lost = {}, {}
+        for r in self.results:
+            for name in {name for name, _ in r.failed_features}:
+                failed[name] = failed.get(name, 0) + 1
+            for name in r.lost_features:
+                lost[name] = lost.get(name, 0) + 1
+        names = sorted(set(failed) | set(lost),
+                       key=lambda n: (-failed.get(n, 0), -lost.get(n, 0), n))
+        if not names:
+            return
+        widget = table(["Feature", "Fails in", "Has no effect in"], 0)
+        widget.setRowCount(len(names))
+        for row, name in enumerate(names):
+            widget.setItem(row, 0, cell(
+                object_label(doc, name), data=name,
+                icon=self.icons["FAIL" if name in failed else "WARNING"]))
+            for column, counts in ((1, failed), (2, lost)):
+                widget.setItem(row, column, cell(
+                    plural(counts[name], "test") if name in counts else "\u2013"))
+        self._tab("Features",
+                  "Select a feature to find it in the model. One that has no "
+                  "effect no longer adds or removes material, such as a pocket "
+                  "that misses the part.", self._selectable(widget))
+
+    def _add_tests_tab(self, doc):
+        widget = table(["Result", "Dimension", "Value", "Volume", "Details"], 4)
+        widget.setRowCount(len(self.results))
+        if not any(r.varied_param or r.level for r in self.results):
+            widget.setColumnHidden(2, True)
+        for row, r in enumerate(self.results):
+            changed = r.status == "PASS" and r.same_topology is False
+            widget.setItem(row, 0, cell(STATUS_NAMES[r.status],
+                                        icon=self.icons[r.status]))
+            if r.varied_param:
+                feature, name = self.names[r.varied_param][:2]
+                what, value = f"{feature}: {name}", number(r.values[r.varied_param])
+            elif r.is_nominal:
+                what, value = "Original model", ""
+            else:
+                what = "All dimensions" if len(r.values) > 4 else ", ".join(
+                    f"{self.names[pid][1]} = {number(v)}"
+                    for pid, v in r.values.items())
+                value = f"\u00b1{r.level}%" if r.level else ""
+            tip = "" if len(r.values) > 40 else "\n".join(
+                f"{': '.join(self.names[pid][:2])} = {number(v)}"
+                for pid, v in r.values.items() if pid in self.names)
+            widget.setItem(row, 1, cell(what, tip))
+            widget.setItem(row, 2, cell(value, tip))
+            widget.setItem(row, 3, cell(
+                f"{r.volume_change_pct:+.1f}%"
+                if r.status == "PASS" and not r.is_nominal else "",
+                "Change in volume"))
+
+            details = []
+            if r.status == "WARNING":
+                details.append("Regenerates, but its geometry has errors")
+            features = dict.fromkeys(name for name, _ in r.failed_features)
+            if features:
+                details.append("Fails: " + ", ".join(
+                    object_label(doc, name) for name in features))
+            if r.error_message:
+                details.append(r.error_message)
+            if r.lost_features:
+                details.append("No effect: " + ", ".join(
+                    object_label(doc, name) for name in r.lost_features))
+            if changed:
+                details.append("Different shape")
+            reasons = "\n".join(f"{object_label(doc, name)}: {text}"
+                                for name, text in r.failed_features)
+            widget.setItem(row, 4, cell(
+                ". ".join(details), reasons or (SHAPE_HELP if changed else "")))
+
+        problems = [_has_problem(r) for r in self.results]
+        only = QtWidgets.QCheckBox(
+            f"Only those to review ({sum(problems):,} of {len(problems):,})")
+
+        def apply(checked):
+            for row, problem in enumerate(problems):
+                widget.setRowHidden(row, checked and not problem)
+
+        only.toggled.connect(apply)
+        only.setChecked(any(problems))
+        only.setEnabled(any(problems))
+        layout = self._tab("All tests", "", widget)
+        layout.insertWidget(0, only)
+
+    # --- Buttons ---
+
+    def _add_buttons(self, layout, csv_path):
+        row = QtWidgets.QHBoxLayout()
+
+        def add(text, tip, action):
+            button = QtWidgets.QPushButton(text)
+            button.setToolTip(tip)
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda _=False: action())
+            row.addWidget(button)
+            return button
+
+        def open_path(path):
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+
+        if csv_path:
+            add("Open table", csv_path, lambda: open_path(csv_path))
+            add("Open folder", os.path.dirname(csv_path),
+                lambda: open_path(os.path.dirname(csv_path)))
+        row.addStretch()
+        add("Test again", "Change the settings and repeat the test",
+            self._test_again)
+        close = add("Close", "", self.close)
+        close.setDefault(True)
+        layout.addLayout(row)
+
+    def _test_again(self):
+        if self.doc_name not in App.listDocuments() or Gui.Control.activeDialog():
+            return
+        App.setActiveDocument(self.doc_name)
+        self.close()
+        clear_selection()
+        from .param_panel import show_panel
+        show_panel()
+
+
+def _centered(widget):
+    """Center a thin widget vertically inside a table cell."""
+    holder = QtWidgets.QWidget()
+    layout = QtWidgets.QVBoxLayout(holder)
+    layout.setContentsMargins(4, 0, 12, 0)
+    layout.addWidget(widget, 0, QtCore.Qt.AlignVCenter)
+    return holder

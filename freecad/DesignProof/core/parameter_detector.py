@@ -138,6 +138,33 @@ class Parameter:
         return (f"Parameter({self.id}{name_part} = {self.value:.2f} {self.unit})")
 
 
+CONSTRAINT_NAMES = {
+    "Distance": "Distance", "DistanceX": "Horizontal distance",
+    "DistanceY": "Vertical distance", "Radius": "Radius",
+    "Diameter": "Diameter", "Angle": "Angle",
+}
+PROPERTY_NAMES = {
+    "LengthFwd": "Length", "LengthRev": "Length, reverse side",
+    "Length2": "Length, second side", "Angle2": "Angle, second side",
+    "Size2": "Second size", "Offset": "Spacing", "Offset2": "Second spacing",
+    "HoleCutDiameter": "Hole cut diameter", "HoleCutDepth": "Hole cut depth",
+}
+
+
+def readable_name(param, doc):
+    """Nombre del parametro para el usuario, sin el objeto al que pertenece."""
+    if param.param_type == "sketch_constraint":
+        obj = doc.getObject(param.source_name)
+        constraint = obj.Constraints[param.constraint_index]
+        # Sketcher numera las restricciones sin nombre desde 1
+        return constraint.Name or (f"{CONSTRAINT_NAMES[constraint.Type]} "
+                                   f"({param.constraint_index + 1})")
+    name = param.id.split(".")[-1]
+    if param.param_type == "feature_property":
+        return PROPERTY_NAMES.get(name, name)
+    return name
+
+
 def _bound_paths(obj):
     """Propiedades de obj controladas por una expresion."""
     return {path.lstrip(".") for path, _ in getattr(obj, "ExpressionEngine", [])}

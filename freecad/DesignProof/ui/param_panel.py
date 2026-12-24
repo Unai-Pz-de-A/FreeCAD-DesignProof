@@ -1,334 +1,468 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # SPDX-FileNotice: Part of the DesignProof addon.
 """
-Parameter Panel
-===============
-Task panel for detecting parameters, configuring ranges,
-and selecting variation mode before running analysis.
+Test Panel
+==========
+Task panel to choose the kind of test, which dimensions to vary and how much.
+The settings are stored next to the model and recovered the next time.
 """
 
-import os
 import json
+import os
+
 import FreeCAD as App
 import FreeCADGui as Gui
 
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtWidgets
 
-from ..core.parameter_detector import detect_parameters
+from ..core.dependency_analyzer import build_graph, find_related_parameters
+from ..core.parameter_detector import detect_parameters, readable_name
 from ..core.variation_engine import (
     LEVELS, MAX_VARIATIONS, ParameterRange, default_range, estimate_space_size
+)
+from .common import (
+    clear_selection, duration, group_label, note, number, plural,
+    select_object
 )
 
 # 2: angles in degrees. Version 1 files stored radians labelled as degrees.
 CONFIG_VERSION = 2
 
+DEFAULT_PERCENT = 30
+DEFAULT_STEPS = 5
+DEFAULT_SAMPLES = 100
+
+# (mode, name, what it is for)
+MODES = [
+    ("oat", "One dimension at a time",
+     "Finds which dimensions break the model and how far each one can go. "
+     "Start here."),
+    ("levels", "All dimensions at once",
+     "Shows how much change the whole model withstands: "
+     + ", ".join(f"\u00b1{level}" for level in LEVELS) + "%."),
+    ("random", "Random combinations",
+     "Tries random values inside the limits of every dimension."),
+    ("factorial", "Every combination",
+     "The most thorough test. Only practical with 3 or 4 dimensions."),
+]
+
+NAME, VALUE, LOW, HIGH = range(4)
+PARAM = QtCore.Qt.UserRole
+
+
+class _ReadOnly(QtWidgets.QStyledItemDelegate):
+    """Only the columns with limits can be edited."""
+
+    def createEditor(self, parent, option, index):
+        return None
+
 
 class ParameterPanel:
-    """FreeCAD Task Panel for parameter configuration."""
+    """FreeCAD Task Panel to configure and start a test."""
 
     def __init__(self):
-        self.params = []
+        self.doc = App.ActiveDocument
+        self.params = detect_parameters(self.doc)
+        self.items = {}      # {param_id: QTreeWidgetItem}
+        self.limits = {}     # {param_id: (min, max)}
+        self._seconds = None  # Per variation, measured in the last test
+        self._loading = True
+
         self.form = QtWidgets.QWidget()
-        self.form.setWindowTitle("Robustness Analyzer - Parameters")
+        self.form.setWindowTitle("Test Model")
         self._build_ui()
-        self._detect_and_populate()
+        self._fill_tree()
+        restored = self._load_config()
+        chosen = self._check_selected_features()
+        if chosen:
+            self.hint.setText("Only the features you selected are checked.")
+        elif restored:
+            self.hint.setText("Settings recovered from the last test.")
+        self.hint.setVisible(bool(chosen or restored))
+        self._loading = False
+        self._update()
+
+    # --- Construction ---
 
     def _build_ui(self):
         layout = QtWidgets.QVBoxLayout(self.form)
+        layout.setSpacing(8)
 
-        # Info label
-        self.info_label = QtWidgets.QLabel("Scanning model for parameters...")
-        layout.addWidget(self.info_label)
-
-        # Parameter table
-        self.table = QtWidgets.QTableWidget()
-        self.table.setColumnCount(6)
-        self.table.setHorizontalHeaderLabels([
-            "Include", "Parameter", "Current", "Min", "Max", "Steps"
-        ])
-        header = self.table.horizontalHeader()
-        header.setStretchLastSection(True)
-        header.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
-        self.table.setAlternatingRowColors(True)
-        layout.addWidget(self.table)
-
-        # Mode selector
-        mode_layout = QtWidgets.QHBoxLayout()
-        mode_layout.addWidget(QtWidgets.QLabel("Mode:"))
         self.mode_combo = QtWidgets.QComboBox()
-        self.mode_combo.addItems(["OAT (One-at-a-Time)", "Full Factorial", "Random Sampling",
-                                  "Robustness Curve"])
-        self.mode_combo.currentIndexChanged.connect(self._update_estimate)
-        mode_layout.addWidget(self.mode_combo)
-        layout.addLayout(mode_layout)
-
-        # Random samples spinbox (only visible in random mode)
-        self.samples_layout = QtWidgets.QHBoxLayout()
-        self.samples_layout.addWidget(QtWidgets.QLabel("Samples:"))
-        self.samples_spin = QtWidgets.QSpinBox()
-        self.samples_spin.setRange(10, 10000)
-        self.samples_spin.setValue(100)
-        self.samples_spin.valueChanged.connect(self._update_estimate)
-        self.samples_layout.addWidget(self.samples_spin)
-        layout.addLayout(self.samples_layout)
-
-        self.mode_note = QtWidgets.QLabel(
-            "Varies all the parameters at once by "
-            + ", ".join(f"+/-{level}%" for level in LEVELS)
-            + " (angles: half that figure, in degrees). Min, Max and Steps are ignored."
-        )
-        self.mode_note.setWordWrap(True)
-        self.mode_note.setVisible(False)
+        for mode, name, _ in MODES:
+            self.mode_combo.addItem(name, mode)
+        self.mode_combo.currentIndexChanged.connect(self._update)
+        layout.addWidget(self.mode_combo)
+        self.mode_note = note("")
         layout.addWidget(self.mode_note)
 
-        # Estimate label
-        self.estimate_label = QtWidgets.QLabel("")
-        self.estimate_label.setStyleSheet("font-weight: bold; color: #333;")
-        layout.addWidget(self.estimate_label)
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("Search dimensions")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        layout.addWidget(self.search)
 
-        # Margin preset buttons
-        preset_layout = QtWidgets.QHBoxLayout()
-        preset_layout.addWidget(QtWidgets.QLabel("Range preset:"))
-        for pct in [10, 20, 30, 50]:
-            btn = QtWidgets.QPushButton(f"+/-{pct}%")
-            btn.clicked.connect(lambda checked, p=pct: self._apply_margin(p))
-            preset_layout.addWidget(btn)
-        layout.addLayout(preset_layout)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["Dimension", "Value", "From", "To"])
+        self.tree.setMinimumHeight(260)
+        self.tree.setEditTriggers(QtWidgets.QAbstractItemView.DoubleClicked
+                                  | QtWidgets.QAbstractItemView.EditKeyPressed)
+        read_only = _ReadOnly(self.tree)
+        self.tree.setItemDelegateForColumn(NAME, read_only)
+        self.tree.setItemDelegateForColumn(VALUE, read_only)
+        header = self.tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(NAME, QtWidgets.QHeaderView.Stretch)
+        for column in (VALUE, LOW, HIGH):
+            header.setSectionResizeMode(
+                column, QtWidgets.QHeaderView.ResizeToContents)
+        self.tree.itemChanged.connect(self._item_changed)
+        self.tree.currentItemChanged.connect(self._show_in_model)
+        layout.addWidget(self.tree, 1)
 
-        # Save/Load config
-        config_layout = QtWidgets.QHBoxLayout()
-        self.save_btn = QtWidgets.QPushButton("Save Config")
-        self.save_btn.clicked.connect(self._save_config)
-        self.load_btn = QtWidgets.QPushButton("Load Config")
-        self.load_btn.clicked.connect(self._load_config)
-        config_layout.addWidget(self.save_btn)
-        config_layout.addWidget(self.load_btn)
-        layout.addLayout(config_layout)
+        row = QtWidgets.QHBoxLayout()
+        for text, tip, action in (
+            ("All", "Check every dimension", lambda: self._check_all(True)),
+            ("None", "Uncheck every dimension", lambda: self._check_all(False)),
+            ("Add related", "Also check the dimensions of the features that "
+             "use the checked ones, or that they depend on.\nPress again to reach further", self._add_related),
+        ):
+            button = QtWidgets.QPushButton(text)
+            button.setToolTip(tip)
+            button.clicked.connect(lambda _=False, act=action: act())
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.hint = note("")
+        layout.addWidget(self.hint)
 
-        self._update_samples_visibility()
+        form = QtWidgets.QFormLayout()
+        self.percent = QtWidgets.QSpinBox()
+        self.percent.setRange(1, 90)
+        self.percent.setValue(DEFAULT_PERCENT)
+        self.percent.setPrefix("\u00b1")
+        self.percent.setSuffix(" %")
+        self.percent.setToolTip(
+            "Sets the limits of all the dimensions. Angles use half that "
+            "figure, in degrees.\nDouble-click a limit in the list to change "
+            "only that one.")
+        self.percent.valueChanged.connect(self._apply_percent)
+        self.percent_label = QtWidgets.QLabel("Change each one by")
+        form.addRow(self.percent_label, self.percent)
 
-    def _detect_and_populate(self):
-        """Detect parameters and fill the table."""
-        doc = App.ActiveDocument
-        if doc is None:
-            self.info_label.setText("No active document!")
+        self.steps = QtWidgets.QSpinBox()
+        self.steps.setRange(2, 50)
+        self.steps.setValue(DEFAULT_STEPS)
+        self.steps.setToolTip("Values tried between the two limits")
+        self.steps.valueChanged.connect(self._update)
+        self.steps_label = QtWidgets.QLabel("Values per dimension")
+        form.addRow(self.steps_label, self.steps)
+
+        self.samples = QtWidgets.QSpinBox()
+        self.samples.setRange(10, MAX_VARIATIONS)
+        self.samples.setValue(DEFAULT_SAMPLES)
+        self.samples.valueChanged.connect(self._update)
+        self.samples_label = QtWidgets.QLabel("Combinations")
+        form.addRow(self.samples_label, self.samples)
+        layout.addLayout(form)
+
+        self.live_view = QtWidgets.QCheckBox("Show each variation in 3D (slower)")
+        layout.addWidget(self.live_view)
+
+        self.estimate = note("")
+        layout.addWidget(self.estimate)
+
+        self.start_button = QtWidgets.QPushButton("Start test")
+        self.start_button.setMinimumHeight(32)
+        # Deferred: accept() deletes the panel, and this button with it
+        self.start_button.clicked.connect(
+            lambda: QtCore.QTimer.singleShot(0, self.accept))
+        layout.addWidget(self.start_button)
+
+    def _fill_tree(self):
+        groups = {}
+        for p in self.params:
+            group = groups.get(p.source_name)
+            if group is None:
+                group = QtWidgets.QTreeWidgetItem(
+                    self.tree, [group_label(self.doc, p.source_name)])
+                group.setFlags(QtCore.Qt.ItemIsEnabled
+                               | QtCore.Qt.ItemIsSelectable
+                               | QtCore.Qt.ItemIsUserCheckable
+                               | QtCore.Qt.ItemIsAutoTristate)
+                group.setFirstColumnSpanned(True)
+                groups[p.source_name] = group
+            item = QtWidgets.QTreeWidgetItem(group)
+            item.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable
+                          | QtCore.Qt.ItemIsUserCheckable
+                          | QtCore.Qt.ItemIsEditable)
+            item.setData(NAME, PARAM, p.id)
+            item.setText(NAME, readable_name(p, self.doc))
+            item.setToolTip(NAME, p.label)
+            item.setText(VALUE, f"{number(p.value)} {p.unit}".strip())
+            for column in (LOW, HIGH):
+                item.setToolTip(column, "Double-click to change this limit")
+            self.items[p.id] = item
+            self._set_limits(p.id, *default_range(p.value, p.unit, DEFAULT_PERCENT))
+            # A 0 is usually an alignment, not a size: only on request
+            item.setCheckState(NAME, QtCore.Qt.Checked if p.value
+                               else QtCore.Qt.Unchecked)
+            if not p.value:
+                item.setToolTip(NAME, f"{p.label}\nNot checked because it is 0")
+        self.tree.expandAll()
+
+    # --- Tree ---
+
+    def _set_limits(self, param_id, low, high):
+        self.limits[param_id] = (low, high)
+        item = self.items[param_id]
+        blocked = self.tree.blockSignals(True)
+        item.setText(LOW, number(low))
+        item.setText(HIGH, number(high))
+        self.tree.blockSignals(blocked)
+
+    def _item_changed(self, item, column):
+        if self._loading:
             return
-
-        self.params = detect_parameters(doc)
-        if not self.params:
-            self.info_label.setText("No dimensional parameters found.")
-            return
-
-        self.info_label.setText(
-            f"Found {len(self.params)} parameters in {doc.Label}"
-        )
-
-        self.table.setRowCount(len(self.params))
-        for i, p in enumerate(self.params):
-            # Checkbox
-            cb = QtWidgets.QCheckBox()
-            cb.setChecked(True)
-            cb.stateChanged.connect(self._update_estimate)
-            self.table.setCellWidget(i, 0, cb)
-
-            # Parameter label
-            label_item = QtWidgets.QTableWidgetItem(p.label)
-            label_item.setFlags(label_item.flags() & ~QtCore.Qt.ItemIsEditable)
-            self.table.setItem(i, 1, label_item)
-
-            # Current value
-            current_item = QtWidgets.QTableWidgetItem(f"{p.value:.2f}")
-            current_item.setFlags(current_item.flags() & ~QtCore.Qt.ItemIsEditable)
-            current_item.setBackground(QtGui.QColor(240, 240, 240))
-            self.table.setItem(i, 2, current_item)
-
-            # Min (editable)
-            min_val, max_val = default_range(p.value, p.unit)
-            self.table.setItem(i, 3, QtWidgets.QTableWidgetItem(str(min_val)))
-
-            # Max (editable)
-            self.table.setItem(i, 4, QtWidgets.QTableWidgetItem(str(max_val)))
-
-            # Steps
-            self.table.setItem(i, 5, QtWidgets.QTableWidgetItem("5"))
-
-        self.table.resizeColumnsToContents()
-        self._update_estimate()
-
-    def _get_selected_ranges(self):
-        """Build ParameterRange list from the table."""
-        ranges = []
-        for i, p in enumerate(self.params):
-            cb = self.table.cellWidget(i, 0)
-            if not cb.isChecked():
-                continue
+        param_id = item.data(NAME, PARAM)
+        if param_id and column in (LOW, HIGH):
+            low, high = self.limits[param_id]
             try:
-                min_val = float(self.table.item(i, 3).text())
-                max_val = float(self.table.item(i, 4).text())
-                steps = int(self.table.item(i, 5).text())
-                if min_val >= max_val or steps < 2:
-                    continue
-                ranges.append(ParameterRange(
-                    p.id, min_val, max_val, steps, p.unit
-                ))
-            except (ValueError, AttributeError):
-                continue
-        return ranges
+                value = float(item.text(column).replace(",", "."))
+            except ValueError:
+                value = None
+            if value is not None:
+                new = (value, high) if column == LOW else (low, value)
+                if new[0] < new[1]:
+                    low, high = new
+            self._set_limits(param_id, low, high)  # Also discards bad text
+        self._update()
 
-    def _get_mode(self):
-        """Return the selected mode string."""
-        idx = self.mode_combo.currentIndex()
-        return ["oat", "factorial", "random", "levels"][idx]
-
-    def _update_estimate(self, *args):
-        """Update the variation count estimate."""
-        ranges = self._get_selected_ranges()
-        mode = self._get_mode()
-
-        if not ranges:
-            self.estimate_label.setText("No parameters selected")
+    def _show_in_model(self, item, _previous=None):
+        if item is None or self._loading:
             return
+        param_id = item.data(NAME, PARAM) or item.child(0).data(NAME, PARAM)
+        source = next(p.source_name for p in self.params if p.id == param_id)
+        select_object(self.doc.Name, source)
 
-        size = estimate_space_size(ranges, mode, self.samples_spin.value())
+    def _filter(self, text):
+        words = text.lower().split()
+        for i in range(self.tree.topLevelItemCount()):
+            group = self.tree.topLevelItem(i)
+            visible = 0
+            for j in range(group.childCount()):
+                item = group.child(j)
+                name = f"{group.text(NAME)} {item.text(NAME)}".lower()
+                match = all(word in name for word in words)
+                item.setHidden(not match)
+                visible += match
+            group.setHidden(not visible)
 
-        color = "#2E7D32" if size <= 100 else "#E65100" if size <= 1000 else "#B71C1C"
-        time_est = size * 0.7  # ~0.7s per variation based on our tests
-        time_str = f"{time_est:.0f}s" if time_est < 60 else f"{time_est/60:.1f}min"
+    def _checked_ids(self):
+        return [p.id for p in self.params
+                if self.items[p.id].checkState(NAME) == QtCore.Qt.Checked]
 
-        self.estimate_label.setText(
-            f"<span style='color:{color}'>"
-            f"Variations: {size} | Est. time: ~{time_str}"
-            f"</span>"
-        )
-        self.mode_note.setVisible(mode == "levels")
-        self._update_samples_visibility()
+    def _set_checked(self, param_ids):
+        blocked = self.tree.blockSignals(True)
+        for param_id, item in self.items.items():
+            item.setCheckState(NAME, QtCore.Qt.Checked if param_id in param_ids
+                               else QtCore.Qt.Unchecked)
+        self.tree.blockSignals(blocked)
+        self.tree.viewport().update()
+        self._update()
 
-    def _update_samples_visibility(self):
-        """Show/hide random samples spinbox based on mode."""
-        is_random = self._get_mode() == "random"
-        self.samples_spin.setVisible(is_random)
+    def _check_all(self, checked):
+        """Check or uncheck the dimensions that the search leaves visible."""
+        ids = set(self._checked_ids())
+        for param_id, item in self.items.items():
+            if not item.isHidden():
+                (ids.add if checked else ids.discard)(param_id)
+        self._set_checked(ids)
 
-    def _apply_margin(self, pct):
-        """Apply a percentage margin to all parameter ranges."""
-        for i, p in enumerate(self.params):
-            min_val, max_val = default_range(p.value, p.unit, pct)
-            self.table.item(i, 3).setText(str(min_val))
-            self.table.item(i, 4).setText(str(max_val))
-        self._update_estimate()
+    def _add_related(self):
+        ids = set(self._checked_ids())
+        related = find_related_parameters(
+            build_graph(self.doc), self.params, ids, depth=1)
+        self._set_checked(ids | {p.id for p, _, _ in related if p.value})
 
-    def _get_config_path(self):
-        """Path for saving/loading config alongside the model."""
-        doc = App.ActiveDocument
-        if doc and doc.FileName:
-            base = os.path.splitext(doc.FileName)[0]
-            return base + "_robustness_config.json"
-        return None
+    def _check_selected_features(self):
+        """Check only the features selected in the model, if there are any."""
+        names = set()
+        pending = [obj for obj in Gui.Selection.getSelection(self.doc.Name)]
+        while pending:
+            obj = pending.pop()
+            if obj.Name in names:
+                continue
+            names.add(obj.Name)
+            pending.extend(getattr(obj, "Group", []))
+            pending.extend(dep for dep in obj.OutList
+                           if dep.TypeId == "Sketcher::SketchObject")
+        ids = {p.id for p in self.params if p.source_name in names and p.value}
+        if ids:
+            self._set_checked(ids)
+        return bool(ids)
 
-    def _save_config(self):
-        """Save current configuration to JSON."""
-        path = self._get_config_path()
+    # --- Settings ---
+
+    def _mode(self):
+        return self.mode_combo.currentData()
+
+    def _apply_percent(self, percent):
+        for p in self.params:
+            self._set_limits(p.id, *default_range(p.value, p.unit, percent))
+        self._update()
+
+    def _ranges(self):
+        by_id = {p.id: p for p in self.params}
+        return [ParameterRange(pid, *self.limits[pid], self.steps.value(),
+                               by_id[pid].unit) for pid in self._checked_ids()]
+
+    def _size(self):
+        ranges = self._ranges()
+        if not ranges:
+            return 0
+        return estimate_space_size(ranges, self._mode(), self.samples.value())
+
+    def _update(self, *_args):
+        """Show only the options of the chosen test, and its size."""
+        if self._loading:
+            return
+        mode = self._mode()
+        self.mode_note.setText(MODES[self.mode_combo.currentIndex()][2])
+        limits = mode != "levels"
+        self.tree.setColumnHidden(LOW, not limits)
+        self.tree.setColumnHidden(HIGH, not limits)
+        for widget in (self.percent, self.percent_label):
+            widget.setVisible(limits)
+        for widget in (self.steps, self.steps_label):
+            widget.setVisible(mode in ("oat", "factorial"))
+        for widget in (self.samples, self.samples_label):
+            widget.setVisible(mode == "random")
+
+        size, checked = self._size(), len(self._checked_ids())
+        if not self.params:
+            text = ("This model has no dimensions to vary. Imported geometry "
+                    "(STEP, meshes) has none.")
+        elif not checked:
+            text = "Check at least one dimension."
+        elif size > MAX_VARIATIONS:
+            text = (f"<b>{size:,} tests are too many</b> (the limit is "
+                    f"{MAX_VARIATIONS:,}). Check fewer dimensions or choose "
+                    "another kind of test.")
+        else:
+            text = (f"<b>{plural(size, 'test')}</b> with "
+                    f"{plural(checked, 'dimension')}")
+            if self._seconds:
+                text += f", about {duration(size * self._seconds)}"
+            text += ". Your model will not be modified."
+        self.estimate.setText(text)
+        self.start_button.setEnabled(0 < size <= MAX_VARIATIONS)
+
+    def _config_path(self):
+        if not self.doc.FileName:
+            return None
+        return os.path.splitext(self.doc.FileName)[0] + "_robustness_config.json"
+
+    def _config(self):
+        checked = set(self._checked_ids())
+        return {
+            "version": CONFIG_VERSION,
+            "mode": self._mode(),
+            "percent": self.percent.value(),
+            "steps": self.steps.value(),
+            "n_samples": self.samples.value(),
+            "seconds_per_test": self._seconds,
+            "parameters": [{
+                "id": p.id,
+                "included": p.id in checked,
+                "value": p.value,
+                "min": self.limits[p.id][0],
+                "max": self.limits[p.id][1],
+            } for p in self.params],
+        }
+
+    def _save_config(self, config):
+        path = self._config_path()
         if not path:
             return
-        config = {
-            "version": CONFIG_VERSION,
-            "mode": self._get_mode(),
-            "n_samples": self.samples_spin.value(),
-            "parameters": [],
-        }
-        for i, p in enumerate(self.params):
-            cb = self.table.cellWidget(i, 0)
-            config["parameters"].append({
-                "id": p.id,
-                "included": cb.isChecked(),
-                "min": self.table.item(i, 3).text(),
-                "max": self.table.item(i, 4).text(),
-                "steps": self.table.item(i, 5).text(),
-            })
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=2)
-        App.Console.PrintMessage(f"Config saved to {path}\n")
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(config, f, indent=2)
+        except OSError as exc:
+            App.Console.PrintWarning(
+                f"[DesignProof] The settings could not be saved: {exc}\n")
 
     def _load_config(self):
-        """Load configuration from JSON."""
-        path = self._get_config_path()
+        """Recover the settings of the last test. Returns True if there are."""
+        path = self._config_path()
         if not path or not os.path.exists(path):
-            App.Console.PrintWarning("No config file found.\n")
-            return
-        with open(path, 'r', encoding='utf-8') as f:
-            config = json.load(f)
+            return False
+        try:
+            with open(path, encoding="utf-8") as f:
+                config = json.load(f)
+            saved = {entry["id"]: entry for entry in config["parameters"]}
+            mode = self.mode_combo.findData(config.get("mode", "oat"))
+            self.mode_combo.setCurrentIndex(max(mode, 0))
+            self.percent.setValue(int(config.get("percent", DEFAULT_PERCENT)))
+            first = next(iter(saved.values()), {})
+            self.steps.setValue(int(config.get(
+                "steps", first.get("steps", DEFAULT_STEPS))))
+            self.samples.setValue(int(config.get("n_samples", DEFAULT_SAMPLES)))
+            self._seconds = config.get("seconds_per_test")
 
-        # Apply mode
-        modes = {"oat": 0, "factorial": 1, "random": 2, "levels": 3}
-        self.mode_combo.setCurrentIndex(modes.get(config.get("mode", "oat"), 0))
-        self.samples_spin.setValue(config.get("n_samples", 100))
+            old_angles = config.get("version", 1) < 2
+            for p in self.params:
+                entry = saved.get(p.id)
+                if entry is None or (old_angles and p.unit == "deg"):
+                    continue
+                self.items[p.id].setCheckState(
+                    NAME, QtCore.Qt.Checked if entry.get("included", True)
+                    else QtCore.Qt.Unchecked)
+                low, high = float(entry["min"]), float(entry["max"])
+                # If the dimension has changed since, its limits are stale
+                same = abs(entry.get("value", p.value) - p.value) < 1e-6
+                if same and low < high:
+                    self._set_limits(p.id, low, high)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            App.Console.PrintWarning(
+                f"[DesignProof] The saved settings could not be read: {exc}\n")
+            return False
+        return True
 
-        # Apply parameter configs
-        param_configs = {pc["id"]: pc for pc in config.get("parameters", [])}
-        old_angles = config.get("version", 1) < 2
-        for i, p in enumerate(self.params):
-            pc = param_configs.get(p.id)
-            if pc and old_angles and p.unit == "deg":
-                App.Console.PrintWarning(
-                    f"[DesignProof] {p.label}: angle range ignored, it was "
-                    "saved by a version that misread angles.\n"
-                )
-            elif pc:
-                self.table.cellWidget(i, 0).setChecked(pc.get("included", True))
-                self.table.item(i, 3).setText(str(pc.get("min", "")))
-                self.table.item(i, 4).setText(str(pc.get("max", "")))
-                self.table.item(i, 5).setText(str(pc.get("steps", "5")))
-
-        self._update_estimate()
-        App.Console.PrintMessage(f"Config loaded from {path}\n")
-
-    # Task panel interface methods
+    # --- Task panel interface ---
 
     def accept(self):
-        """Called when OK is pressed. Launches analysis."""
-        ranges = self._get_selected_ranges()
-        if not ranges:
-            QtWidgets.QMessageBox.warning(
-                self.form, "No Parameters",
-                "Select at least one parameter with valid ranges."
-            )
+        """Called when the test button is pressed."""
+        if not 0 < self._size() <= MAX_VARIATIONS:
             return False
+        ranges = self._ranges()
+        nominal = {r.param_id: p.value for r in ranges
+                   for p in self.params if p.id == r.param_id}
+        config, live_view = self._config(), self.live_view.isChecked()
+        self._save_config(config)
+        clear_selection()
+        Gui.Control.closeDialog()  # Deletes the widgets of the panel
 
-        mode = self._get_mode()
-        n_samples = self.samples_spin.value()
-        size = estimate_space_size(ranges, mode, n_samples)
-        if size > MAX_VARIATIONS:
-            QtWidgets.QMessageBox.warning(
-                self.form, "Too many variations",
-                f"{size} variations exceed the limit of {MAX_VARIATIONS}. "
-                "Use fewer parameters or steps, or another mode."
-            )
-            return False
-
-        nominal_values = {p.id: p.value for p in self.params
-                         if p.id in {r.param_id for r in ranges}}
-
-        # Store config for the analysis dialog to pick up
-        self.form.setProperty("ranges", ranges)
-        self.form.setProperty("mode", mode)
-        self.form.setProperty("n_samples", n_samples)
-        self.form.setProperty("nominal_values", nominal_values)
-        self.form.setProperty("params", self.params)
-
-        # Save config automatically
-        self._save_config()
-
-        Gui.Control.closeDialog()
-
-        # Launch analysis
-        from .analysis_dialog import run_analysis_dialog
-        params_map = {p.id: p for p in self.params}
-        run_analysis_dialog(ranges, params_map, mode, n_samples, nominal_values)
+        from .analysis_dialog import run_analysis
+        seconds = run_analysis(
+            self.doc, ranges, {p.id: p for p in self.params}, config["mode"],
+            config["n_samples"], nominal, live_view)
+        if seconds:
+            self._save_config(dict(config, seconds_per_test=seconds))
         return True
 
     def reject(self):
-        """Called when Cancel is pressed."""
+        clear_selection()
         Gui.Control.closeDialog()
         return True
 
     def getStandardButtons(self):
-        return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+        # The start button is in the panel. Renaming the standard one needs a
+        # reference to a widget created by FreeCAD, which PySide keeps after
+        # the panel is closed and can later confuse with another widget.
+        return QtWidgets.QDialogButtonBox.Cancel
+
+
+def show_panel():
+    panel = ParameterPanel()
+    Gui.Control.showDialog(panel)
+    return panel

@@ -13,33 +13,14 @@ class DesignProofWorkbench(Gui.Workbench):
 
     def Initialize(self):
         try:
-            from .ui.commands import (
-                CmdDetectParameters,
-                CmdFocusedAnalysis,
-                CmdModelMetrics,
-                CmdRunAnalysis,
-            )
+            from .ui.commands import CmdModelMetrics, CmdTestModel
 
-            Gui.addCommand("DesignProof_DetectParameters", CmdDetectParameters())
-            Gui.addCommand("DesignProof_RunAnalysis", CmdRunAnalysis())
-            Gui.addCommand("DesignProof_FocusedAnalysis", CmdFocusedAnalysis())
+            Gui.addCommand("DesignProof_TestModel", CmdTestModel())
             Gui.addCommand("DesignProof_ModelMetrics", CmdModelMetrics())
 
-            self.appendToolbar("DesignProof", [
-                "DesignProof_DetectParameters",
-                "DesignProof_RunAnalysis",
-                "DesignProof_FocusedAnalysis",
-                "Separator",
-                "DesignProof_ModelMetrics",
-            ])
-
-            self.appendMenu("DesignProof", [
-                "DesignProof_DetectParameters",
-                "DesignProof_RunAnalysis",
-                "DesignProof_FocusedAnalysis",
-                "Separator",
-                "DesignProof_ModelMetrics",
-            ])
+            commands = ["DesignProof_TestModel", "DesignProof_ModelMetrics"]
+            self.appendToolbar("DesignProof", commands)
+            self.appendMenu("DesignProof", commands)
         except Exception as exc:
             import FreeCAD as App
 

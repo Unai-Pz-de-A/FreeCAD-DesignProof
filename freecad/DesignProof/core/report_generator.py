@@ -98,7 +98,7 @@ def parameter_effects(results):
     return {pid: round(sum(v) / len(v), 1) for pid, v in effects.items()}
 
 
-def _compute_summary(results):
+def summarize(results):
     """Calcula estadisticas resumen de los resultados."""
     total = len(results)
     if total == 0:
@@ -319,7 +319,7 @@ def generate_report(results, params_map, output_dir, metrics=None):
     generate_csv(results, params_map, csv_path)
 
     # Resumen
-    summary = _compute_summary(results)
+    summary = summarize(results)
     summary_text = generate_summary_text(summary, metrics)
 
     summary_path = os.path.join(output_dir, f"robustness_{timestamp}_summary.txt")

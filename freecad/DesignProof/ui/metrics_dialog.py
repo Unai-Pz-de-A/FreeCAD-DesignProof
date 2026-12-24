@@ -3,113 +3,131 @@
 """
 Metrics Dialog
 ==============
-Quick dialog showing model complexity metrics and
-the dependency structure.
+Complexity of the model, sketches that are not fully constrained and
+dependencies between features.
 """
 
 import FreeCAD as App
 import FreeCADGui as Gui
 
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from ..core.dependency_analyzer import (
     analyze_dependencies, under_constrained_sketches
 )
+from .common import (
+    COLORS, cell, dot_icon, heading, note, object_label, plural, select_object,
+    table
+)
+
+# {key: (name, what it means)}
+METRICS = {
+    "feature_count": ("Features", "Objects in the dependency graph"),
+    "edge_count": ("Dependencies", "Links between those features"),
+    "max_depth": ("Longest chain",
+                  "Features in a row where each one depends on the previous one"),
+    "average_degree": ("Links per feature", "Average number of connections"),
+    "cyclomatic_complexity": ("Cyclomatic complexity",
+                              "Independent paths in the graph. A simple chain is 1"),
+    "graph_density": ("Graph density", "From 0 (few links) to 1 (all linked)"),
+    "degree_entropy": ("Degree entropy",
+                       "How uneven the links between features are, in bits"),
+    "faces": ("Faces", "In the final parts"),
+    "edges": ("Edges", "In the final parts"),
+    "vertices": ("Vertices", "In the final parts"),
+    "under_constrained_sketches": (
+        "Loose sketches", "Sketches that are not fully constrained"),
+    "sketch_free_dof": ("Free degrees of freedom", "Left in those sketches"),
+}
 
 
 def show_metrics_dialog():
-    """Show a dialog with model complexity metrics."""
+    """Show the complexity metrics of the active model."""
     doc = App.ActiveDocument
     if doc is None:
-        QtWidgets.QMessageBox.warning(None, "Error", "No active document.")
-        return
+        return None
+    dialog = MetricsDialog(doc)
+    dialog.show()
+    return dialog
 
-    analysis = analyze_dependencies(doc)
-    metrics = analysis["metrics"]
-    graph = analysis["graph"]
 
-    dlg = QtWidgets.QDialog(Gui.getMainWindow())
-    dlg.setWindowTitle(f"Model Metrics - {doc.Label}")
-    dlg.setMinimumSize(600, 500)
-    layout = QtWidgets.QVBoxLayout(dlg)
+class MetricsDialog(QtWidgets.QDialog):
+    """Metrics window. It does not block FreeCAD."""
 
-    # Metrics table
-    layout.addWidget(QtWidgets.QLabel("<h3>Complexity Metrics</h3>"))
+    def __init__(self, doc):
+        super().__init__(Gui.getMainWindow())
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self.setWindowTitle(f"Model metrics - {doc.Label}")
+        self.resize(700, 560)
+        self.doc_name = doc.Name
+        analysis = analyze_dependencies(doc)
+        metrics, graph = analysis["metrics"], analysis["graph"]
+        loose = under_constrained_sketches(doc)
 
-    descriptions = {
-        "feature_count": "Total features (nodes in the dependency graph)",
-        "edge_count": "Total dependencies (edges in the graph)",
-        "average_degree": "Average connections per feature (2*E/N)",
-        "max_depth": "Longest dependency chain",
-        "cyclomatic_complexity": "Independent paths (E-N+inputs+outputs, Davis 2014). Linear chain=1",
-        "graph_density": "How connected the graph is (0=sparse, 1=complete)",
-        "degree_entropy": "Heterogeneity of dependency structure (bits)",
-        "faces": "Faces of the final parts",
-        "edges": "Edges of the final parts",
-        "vertices": "Vertices of the final parts",
-        "under_constrained_sketches": "Sketches that can deform unexpectedly when a dimension changes",
-        "sketch_free_dof": "Degrees of freedom left in those sketches",
-    }
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 12)
+        layout.addWidget(heading(
+            f"{plural(metrics['feature_count'], 'feature')}, "
+            f"{metrics['max_depth']} in the longest chain", 1.7))
 
-    m_table = QtWidgets.QTableWidget()
-    m_table.setRowCount(len(metrics))
-    m_table.setColumnCount(3)
-    m_table.setHorizontalHeaderLabels(["Metric", "Value", "Description"])
-    m_table.horizontalHeader().setStretchLastSection(True)
-    m_table.setAlternatingRowColors(True)
+        tabs = QtWidgets.QTabWidget()
+        layout.addWidget(tabs, 1)
 
-    for i, (key, val) in enumerate(metrics.items()):
-        label = key.replace("_", " ").title()
-        m_table.setItem(i, 0, QtWidgets.QTableWidgetItem(label))
-        m_table.setItem(i, 1, QtWidgets.QTableWidgetItem(str(val)))
-        desc = descriptions.get(key, "")
-        m_table.setItem(i, 2, QtWidgets.QTableWidgetItem(desc))
+        if loose:
+            icon = dot_icon(COLORS["WARNING"])
+            widget = table(["Sketch", "Free degrees of freedom"])
+            widget.setRowCount(len(loose))
+            for row, (name, dof) in enumerate(loose.items()):
+                widget.setItem(row, 0, cell(object_label(doc, name), icon=icon, data=name))
+                widget.setItem(row, 1, cell(dof))
+            self._add_tab(tabs, f"To review ({len(loose)})",
+                          "These sketches are not fully constrained. They can "
+                          "deform unexpectedly when a dimension changes.", widget)
 
-    m_table.resizeColumnsToContents()
-    layout.addWidget(m_table)
+        widget = table(["Metric", "Value", "What it means"], 2)
+        widget.setRowCount(len(metrics))
+        for row, (key, value) in enumerate(metrics.items()):
+            name, meaning = METRICS.get(key, (key.replace("_", " "), ""))
+            widget.setItem(row, 0, cell(name))
+            widget.setItem(row, 1, cell(
+                f"{value:.4g}" if isinstance(value, float) else value))
+            widget.setItem(row, 2, cell(meaning, meaning))
+        self._add_tab(tabs, "Metrics", "", widget)
 
-    loose = under_constrained_sketches(doc)
-    if loose:
-        label = QtWidgets.QLabel("<b>Under-constrained sketches:</b> " + ", ".join(
-            f"{name} ({dof} DoF)" for name, dof in loose.items()))
-        label.setWordWrap(True)
-        layout.addWidget(label)
+        def labels(names):
+            return ", ".join(object_label(doc, name) for name in names) or "\u2013"
 
-    # Dependency list
-    layout.addWidget(QtWidgets.QLabel("<h3>Feature Dependencies</h3>"))
+        widget = table(["Feature", "Depends on", "Used by"], 1)
+        widget.horizontalHeader().setSectionResizeMode(
+            2, QtWidgets.QHeaderView.Stretch)
+        widget.setRowCount(len(graph.nodes))
+        for row, name in enumerate(graph.nodes):
+            widget.setItem(row, 0, cell(
+                object_label(doc, name), graph.nodes[name]["type"], data=name))
+            for column, names in ((1, graph.dependencies_of(name)),
+                                  (2, graph.dependents_of(name))):
+                widget.setItem(row, column, cell(labels(names), labels(names)))
+        self._add_tab(tabs, "Dependencies", "", widget)
 
-    dep_table = QtWidgets.QTableWidget()
-    nodes = list(graph.nodes.keys())
-    dep_table.setRowCount(len(nodes))
-    dep_table.setColumnCount(4)
-    dep_table.setHorizontalHeaderLabels([
-        "Feature", "Type", "Depends on", "Used by"
-    ])
-    dep_table.horizontalHeader().setStretchLastSection(True)
-    dep_table.setAlternatingRowColors(True)
+        row = QtWidgets.QHBoxLayout()
+        row.addStretch()
+        close = QtWidgets.QPushButton("Close")
+        close.clicked.connect(self.close)
+        row.addWidget(close)
+        layout.addLayout(row)
 
-    for i, name in enumerate(nodes):
-        node_info = graph.nodes[name]
-        type_short = node_info["type"].split("::")[-1]
-        deps = graph.dependencies_of(name)
-        dependents = graph.dependents_of(name)
+    def _add_tab(self, tabs, title, text, widget):
+        def show():
+            item = widget.item(widget.currentRow(), 0)
+            if item and item.data(QtCore.Qt.UserRole):
+                select_object(self.doc_name, item.data(QtCore.Qt.UserRole))
+        widget.itemSelectionChanged.connect(show)
 
-        dep_table.setItem(i, 0, QtWidgets.QTableWidgetItem(name))
-        dep_table.setItem(i, 1, QtWidgets.QTableWidgetItem(type_short))
-        dep_table.setItem(i, 2, QtWidgets.QTableWidgetItem(", ".join(deps)))
-        dep_table.setItem(i, 3, QtWidgets.QTableWidgetItem(", ".join(dependents)))
-
-        # Highlight high-dependency features
-        if len(deps) + len(dependents) > 5:
-            for col in range(4):
-                dep_table.item(i, col).setBackground(QtGui.QColor(255, 245, 200))
-
-    dep_table.resizeColumnsToContents()
-    layout.addWidget(dep_table)
-
-    # Close button
-    close_btn = QtWidgets.QPushButton("Close")
-    close_btn.clicked.connect(dlg.close)
-    layout.addWidget(close_btn)
-
-    dlg.exec()
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setContentsMargins(10, 10, 10, 10)
+        if text:
+            layout.addWidget(note(text))
+        layout.addWidget(widget, 1)
+        tabs.addTab(tab, title)

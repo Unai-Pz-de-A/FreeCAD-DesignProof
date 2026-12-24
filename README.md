@@ -33,69 +33,64 @@ Restart FreeCAD. The workbench will appear in the workbench selector.
 
 ## Screenshots
 
-### Parameter Detection
-Configure which parameters to vary, set custom ranges or use preset margins, and choose the variation mode.
+### Choose what to test
+Every dimension of the model, grouped by feature. The default settings are enough to start.
 
-![Parameter detection panel](Resources/screenshots/01_param_panel.jpg)
+![Test Model panel](Resources/screenshots/01_test_panel.png)
 
-### Running Analysis
-The analysis runs variation by variation, showing real-time progress over the 3D model.
+### See what breaks it
+The dimensions that cause problems come first, with the range of values that can be used safely.
 
-![Analysis in progress](Resources/screenshots/02_analysis_running.jpg)
+![Results of a test](Resources/screenshots/02_results.png)
 
-### Analysis Results
-Results dialog with robustness rating, success rate, and detailed per-variation breakdown. Export to CSV for further analysis.
+### See how much change it withstands
+With all the dimensions changing at once.
 
-![Analysis results dialog](Resources/screenshots/03_analysis_results.jpg)
+![Results with all dimensions at once](Resources/screenshots/03_all_at_once.png)
 
-### Model Metrics
-Standalone dependency analysis with complexity metrics (degree entropy, cyclomatic complexity, graph density) and full feature dependency table.
-
-![Model metrics dialog](Resources/screenshots/04_model_metrics.jpg)
-
-### Full Workflow
-![DesignProof workflow demo](https://github.com/Unai-Pz-de-A/FreeCAD-DesignProof/releases/download/v0.1.2/05_workflow_demo.gif)
+### Model metrics
+![Model metrics window](Resources/screenshots/04_model_metrics.png)
 
 ## Features
 
 - **Automatic parameter detection** -- Sketch constraints (Distance, DistanceX, DistanceY, Radius, Diameter, Angle), feature dimensions (Extrusion, Pad, Pocket, Revolution, Groove, Fillet, Chamfer, Hole, Draft, Thickness, patterns), primitives (boxes, cylinders, cones, spheres, ellipsoids, tori and prisms), and the spreadsheet cells with an alias, VarSet and PropertyBag variables that drive the model.
-- **Four variation modes** -- One-at-a-Time (OAT), Full Factorial, Random Sampling, and Robustness Curve.
-- **Interactive GUI** -- Parameter table with editable ranges, preset margins (+/-10%, 20%, 30%, 50%), save/load configuration as JSON.
-- **Robust ranges** -- How far each dimension can move before something fails, or how much each one affects the success rate.
+- **Four kinds of test** -- One dimension at a time, all at once, random combinations, and every combination.
+- **One panel** -- Search the dimensions, change them all by the same percentage or set the limits of each one. The settings are saved next to the model and recovered the next time.
+- **Safe ranges** -- How far each dimension can move before something fails, or how much each one affects the success rate.
 - **Design intent hint** -- Flags variations that regenerate but end up with a different topology.
-- **Results dialog** -- Four tabs: Variations, Robustness, Failure Analysis, and Model Metrics.
+- **Results linked to the model** -- Select a dimension or a feature in the results to find it in the 3D view.
 - **Model metrics** -- Features and dependencies, cyclomatic complexity, degree entropy, maximum depth, faces, edges and vertices, and under-constrained sketches.
 - **CSV report generation** -- Export detailed results for further analysis.
 - **Robustness rating** -- EXCELLENT (>=90%), GOOD (>=70%), MODERATE (>=50%), POOR (>=25%), CRITICAL (<25%).
 
 ## How it works
 
-In the default **OAT (One-at-a-Time)** mode, each parameter is varied independently while all others remain at their nominal values. For each parameter, the tool generates evenly spaced values between a configured minimum and maximum (e.g., +/-30% of the original value in 5 steps). After each change, FreeCAD recomputes the model and DesignProof checks every feature for errors. The **success rate** is the percentage of variations that regenerate without errors.
+In the default test, **One dimension at a time** (OAT), each parameter is varied independently while all others remain at their nominal values. For each parameter, the tool generates evenly spaced values between a configured minimum and maximum (e.g., +/-30% of the original value in 5 steps). After each change, FreeCAD recomputes the model and DesignProof checks every feature for errors. The **success rate** is the percentage of variations that regenerate without errors.
 
-The analysis runs on a temporary copy of the document, so your model is never modified. Each variation ends in one of three states:
+The analysis runs on a temporary copy of the document, so your model is never modified. Each variation ends in one of three states. The window and the CSV file use different words for them:
 
-- **PASS** -- Every feature regenerates and the resulting parts are valid.
-- **WARNING** -- The model regenerates, but the final shape does not pass FreeCAD's validity check.
-- **FAIL** -- A feature fails, a value is rejected, or a part disappears or collapses to zero volume.
+- **Passed** (`PASS`) -- Every feature regenerates and the resulting parts are valid.
+- **Invalid shape** (`WARNING`) -- The model regenerates, but the final shape does not pass FreeCAD's validity check.
+- **Failed** (`FAIL`) -- A feature fails, a value is rejected, or a part disappears or collapses to zero volume.
 
-This approach isolates the effect of each parameter, making it straightforward to pinpoint which dimensions and features are fragile. It does not find failures that only appear when several dimensions change together. For that, use one of the other modes:
+This approach isolates the effect of each parameter, making it straightforward to pinpoint which dimensions and features are fragile. It does not find failures that only appear when several dimensions change together. For that, use one of the other tests:
 
-- **Full Factorial** -- Every combination of the chosen values, plus the original model. Select only the functional dimensions that are likely to change, with realistic ranges.
-- **Random Sampling** -- A random subset of those combinations.
-- **Robustness Curve** -- Varies all the parameters at once by ±1%, 5%, 10%, 30%, 50% and 80%, and reports the success rate at each step. It uses a two-level fractional factorial design, with at most 128 variations per step for up to 127 parameters.
+- **Every combination** (full factorial) -- Every combination of the chosen values, plus the original model. Select only the functional dimensions that are likely to change, with realistic ranges.
+- **Random combinations** (random sampling) -- A random subset of those combinations.
+- **All dimensions at once** (robustness curve) -- Varies all the parameters at once by ±1%, 5%, 10%, 30%, 50% and 80%, and reports the success rate at each step. It uses a two-level fractional factorial design, with at most 128 variations per step for up to 127 parameters.
 
 ## Methodology
 
 | Source | What DesignProof uses |
 |--------|-----------------------|
 | Aranburu et al. (2022) | Success rate = scenarios that regenerate / total scenarios. Full factorial over functional dimensions, including the original model. Regeneration time. Reporting design intent separately from regeneration. |
-| Nerenst et al. (2023) | Robustness Curve mode: variation steps, two-level fractional factorial design and success rate per step. |
+| Nerenst et al. (2023) | All dimensions at once: variation steps, two-level fractional factorial design and success rate per step. |
 | Company et al. (2025) | Checking geometry validity as well as regeneration, and counting the free degrees of freedom of the sketches. |
 | Davis (2014) | Cyclomatic complexity of graphs with several inputs and outputs. |
 
 What differs from the papers, or does not come from them:
 
-- **OAT mode, the robust ranges and the rating labels** (EXCELLENT to CRITICAL) are DesignProof's own. The rating is only a guide: the same model gets a different one depending on the mode and the ranges.
+- **One dimension at a time, the safe ranges and the rating labels** (Excellent to Critical) are DesignProof's own. The rating is only a guide: the same model gets a different one depending on the kind of test and the ranges.
 - **Design intent** was checked by hand in Aranburu et al. DesignProof only compares the number of solids, faces, edges and vertices with the original. A change is a reason to look at that variation, not proof of an error, and some losses of intent (e.g. a hole that stops being concentric) do not change the topology.
 - **Invalid shapes** are reported as WARNING and do not count as a success. Aranburu et al. count system warnings as successes.
 - **Angles** vary by half the percentage, in degrees (30% is ±15°). Nerenst et al. apply the percentage to every dimension.
@@ -108,24 +103,31 @@ What differs from the papers, or does not come from them:
 
 ## Usage
 
-1. Open a parametric model (`.FCStd`) in FreeCAD.
-2. Switch to the **DesignProof** workbench.
-3. Click **Detect Parameters** to scan the model and configure variation ranges.
-4. Adjust ranges or use a preset margin, select the variation mode, then click OK.
-5. The analysis runs with a progress dialog. Results are presented in four tabs:
-   - **Variations** -- Every parameter combination and its result.
-   - **Robustness** -- Robust range of each parameter, robustness curve or parameter effects, depending on the mode.
-   - **Failure Analysis** -- Which parameters and features cause failures.
-   - **Model Metrics** -- Complexity and dependency metrics.
-6. Use **Model Metrics** from the toolbar for standalone dependency analysis.
+1. Open a parametric model (`.FCStd`) and switch to the **DesignProof** workbench.
+2. Click **Test Model**. To test only part of the model, select those features first.
+3. Click **Start test**. The default settings change each dimension by ±30%, one at a time.
+4. Read the results:
+   - **Dimensions** -- The safe range of each dimension or how much it influences the result, depending on the kind of test.
+   - **How much it withstands** -- Tests that pass at each level of change (only in *All dimensions at once*).
+   - **Features** -- The features that fail or that stop having any effect.
+   - **All tests** -- Each test with its values. By default, only those to review.
+5. Repair the model and click **Test again**.
+
+You can keep working in FreeCAD with the results open. The full table is saved as a CSV file in a `results` folder next to the model.
+
+In the panel:
+
+- **Double-click a limit** in the From and To columns to change only that one. **Change each one by** sets all of them again.
+- **Add related** also checks the dimensions of the features connected to the checked ones. Press it again to reach further.
+- Dimensions with a value of 0 are not checked at first.
+- Sketch dimensions without a name show the number they have in the Sketcher, such as *Radius (4)*. Give them a name in the sketch to recognize them more easily.
 
 ### Toolbar commands
 
 | Command | Description |
 |---------|-------------|
-| Detect Parameters | Scan model, configure ranges and variation mode |
-| Run Analysis | Execute variation test with progress dialog |
-| Model Metrics | View dependency graph and complexity metrics |
+| Test Model | Choose what to vary and test the model |
+| Model Metrics | Complexity, loose sketches and dependencies between features |
 
 ### Headless usage
 
@@ -169,7 +171,7 @@ Tested with FreeCAD 1.1.3 on Windows. One dimension at a time (OAT, ±30%, 5 ste
 | Part (Rookies064) | Part WB | 23 | 93 | 95.7%* | 0 | EXCELLENT |
 | TestModel | PartDesign | 8 | 33 | 93.9% | 0 | EXCELLENT |
 
-All dimensions at once (Robustness Curve), success rate at each level:
+All dimensions at once (robustness curve), success rate at each level:
 
 | Model | ±1% | ±5% | ±10% | ±30% | ±50% | ±80% |
 |-------|-----|-----|------|------|------|------|
@@ -188,8 +190,9 @@ The Rookies models come from the FreeCAD Rookies series by Paulo Ferreira 3D (Gr
 
 - Only detects dimensional parameters. Fillets and chamfers from the Part workbench, wedges and the angles of primitives are not covered. Booleans, enumerations, and placement parameters are not yet supported.
 - Dimensions driven by an expression are skipped: vary the spreadsheet cell or VarSet variable that drives them instead. Parameters in external files are not detected.
-- An analysis is limited to 10,000 variations, which Full Factorial mode reaches quickly (exponential growth).
+- An analysis is limited to 10,000 variations, which **Every combination** reaches quickly (exponential growth).
 - Fillet and Chamfer features are commonly the most sensitive to parameter changes -- in the test set used, they account for most regeneration failures.
+- A variation that breaks a fillet can be reported as Failed in one run and as Invalid shape in the next. Neither counts as a success, so the success rate does not change.
 
 ## Roadmap
 
