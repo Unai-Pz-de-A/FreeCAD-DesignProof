@@ -25,6 +25,11 @@ import math
 from collections import deque, defaultdict
 
 
+# Ejes y planos que FreeCAD crea solo en cada Body o Part. No son
+# decisiones de modelado, asi que no cuentan en las metricas.
+ORIGIN_TYPES = {"App::Origin", "App::Line", "App::Plane", "App::Point"}
+
+
 class DependencyGraph:
     """Grafo de dependencias entre features de un modelo FreeCAD."""
 
@@ -74,7 +79,7 @@ class DependencyGraph:
 def build_graph(doc=None):
     """
     Construye el grafo de dependencias desde un documento FreeCAD.
-    Usa obj.OutList (dependencias) y obj.InList (dependientes).
+    Usa obj.OutList (dependencias). Excluye los objetos de origen.
     """
     if doc is None:
         doc = App.ActiveDocument
@@ -84,13 +89,15 @@ def build_graph(doc=None):
     graph = DependencyGraph()
 
     for obj in doc.Objects:
+        if obj.TypeId in ORIGIN_TYPES:
+            continue
         graph.add_node(obj.Name, obj.TypeId, obj.Label)
 
     for obj in doc.Objects:
         # OutList = objetos de los que este depende
-        if hasattr(obj, 'OutList'):
+        if obj.Name in graph.nodes and hasattr(obj, 'OutList'):
             for dep in obj.OutList:
-                if dep.Name in graph.nodes:
+                if dep.Document == doc and dep.Name in graph.nodes:
                     graph.add_edge(obj.Name, dep.Name)
 
     return graph
@@ -256,28 +263,24 @@ def average_degree(graph):
 
 def max_depth(graph):
     """
-    Profundidad maxima: camino mas largo desde cualquier raiz
-    hasta cualquier hoja, siguiendo las dependencias.
+    Profundidad maxima: numero de aristas del camino mas largo desde
+    cualquier raiz hasta cualquier hoja, siguiendo las dependencias.
     """
-    if not graph.nodes:
-        return 0
+    # Orden topologico: un nodo se procesa cuando ya se conoce la
+    # profundidad de todas sus dependencias. Un ciclo queda sin procesar.
+    pending = {n: len(graph.dependencies_of(n)) for n in graph.nodes}
+    depth = {n: 0 for n in graph.nodes}
+    queue = deque(graph.roots)
 
-    max_d = 0
-    # BFS desde cada raiz
-    for root in graph.roots:
-        visited = set()
-        queue = [(root, 0)]
-        while queue:
-            node, depth = queue.pop(0)
-            if node in visited:
-                continue
-            visited.add(node)
-            max_d = max(max_d, depth)
-            for child in graph.dependents_of(node):
-                if child not in visited:
-                    queue.append((child, depth + 1))
+    while queue:
+        node = queue.popleft()
+        for child in graph.dependents_of(node):
+            depth[child] = max(depth[child], depth[node] + 1)
+            pending[child] -= 1
+            if pending[child] == 0:
+                queue.append(child)
 
-    return max_d
+    return max(depth.values(), default=0)
 
 
 def cyclomatic_complexity(graph):

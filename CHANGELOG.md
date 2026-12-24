@@ -7,6 +7,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Sketch angles were read in radians but written back as degrees, which deformed the model and left it deformed after the analysis.
+- The analysis now runs on a temporary copy. The open document is no longer modified.
+- Values that FreeCAD rejects or that an expression overrides are reported as FAIL. They used to count as PASS.
+- Revolution angles were applied in mm and always rejected.
+- Spreadsheet aliases are now detected and varied, as the README stated.
+- A loose sketch or plane at the end of the tree no longer makes every variation fail. All final parts are checked, not just the last object.
+- Parts that collapse to zero volume are reported as FAIL.
+- Each variation starts from the original geometry, so a failure no longer affects the following ones.
+- The WARNING status (invalid final shape) could never be reported.
+- Max Depth now measures the longest dependency chain.
+- "Open CSV" works on Linux and macOS.
+- The Random Sampling estimate was capped at 100 variations.
+- Errors in the task panels with recent PySide6 versions, and when selecting a parameter in Focused Analysis.
+
+### Added
+
+- Parameters from Groove, Fillet, Chamfer, Hole, Draft and Thickness, the second length of Pad and Pocket, and `LengthRev` of Part extrusions.
+- Limit of 10,000 variations per analysis.
+- Automated tests: `freecadcmd tests/run_tests.py`.
+
+### Changed
+
+- Default ranges are now exactly the chosen percentage. The previous minimum margin of 1 mm distorted small dimensions. Angles use a margin in degrees equal to half the percentage in every panel.
+- Dimensions that FreeCAD ignores (e.g. the length of a Through All pocket) or that are driven by an expression are no longer listed.
+- Metrics no longer count origin axes and planes, so their values differ from previous versions.
+- Angle ranges in configuration files saved by previous versions are ignored.
+
 ## [0.1.3] - 2026-04-22
 
 ### Fixed

@@ -27,7 +27,7 @@ Thank you for considering contributing to DesignProof! Every contribution matter
 
 1. Fork the repository and create a branch from `main`.
 2. Make your changes. Keep commits focused on a single change.
-3. Test your changes by running the workbench on a parametric FreeCAD model.
+3. Run the automated tests with `freecadcmd tests/run_tests.py`, and test your changes by running the workbench on a parametric FreeCAD model.
 4. Open a pull request with a clear description of what you changed and why.
 
 ## Code style

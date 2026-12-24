@@ -58,7 +58,7 @@ Standalone dependency analysis with complexity metrics (Li entropy, cyclomatic c
 
 ## Features
 
-- **Automatic parameter detection** -- Sketch constraints (Distance, DistanceX, DistanceY, Radius, Diameter, Angle), extrusion properties (LengthFwd, LengthRev), and spreadsheet-driven parameters.
+- **Automatic parameter detection** -- Sketch constraints (Distance, DistanceX, DistanceY, Radius, Diameter, Angle), feature dimensions (Extrusion, Pad, Pocket, Revolution, Groove, Fillet, Chamfer, Hole, Draft, Thickness), and spreadsheet cells with an alias that drive the model.
 - **Three variation modes** -- One-at-a-Time (OAT), Full Factorial, and Random Sampling.
 - **Interactive GUI** -- Parameter table with editable ranges, preset margins (+/-10%, 20%, 30%, 50%), save/load configuration as JSON.
 - **Results dialog** -- Three tabs: Variations, Failure Analysis, and Model Metrics.
@@ -69,6 +69,12 @@ Standalone dependency analysis with complexity metrics (Li entropy, cyclomatic c
 ## How it works
 
 In the default **OAT (One-at-a-Time)** mode, each parameter is varied independently while all others remain at their nominal values. For each parameter, the tool generates evenly spaced values between a configured minimum and maximum (e.g., +/-30% of the original value in 5 steps). After each change, FreeCAD recomputes the model and DesignProof checks every feature for errors. The **success rate** is the percentage of variations that regenerate without errors.
+
+The analysis runs on a temporary copy of the document, so your model is never modified. Each variation ends in one of three states:
+
+- **PASS** -- Every feature regenerates and the resulting parts are valid.
+- **WARNING** -- The model regenerates, but the final shape does not pass FreeCAD's validity check.
+- **FAIL** -- A feature fails, a value is rejected, or a part disappears or collapses to zero volume.
 
 This approach isolates the effect of each parameter, making it straightforward to pinpoint which dimensions and features are fragile. Full Factorial and Random Sampling modes are available for more thorough or exploratory analysis.
 
@@ -106,24 +112,25 @@ doc = App.openDocument("model.FCStd")
 
 from freecad.DesignProof.core.parameter_detector import detect_parameters
 from freecad.DesignProof.core.variation_engine import (
-    generate_variations, ParameterRange,
+    default_range, generate_variations, ParameterRange,
 )
-from freecad.DesignProof.core.recompute_tester import RobustnessTester
+from freecad.DesignProof.core.recompute_tester import run_on_copy
 
 params = detect_parameters(doc)
-ranges = [ParameterRange(p.id, p.value * 0.7, p.value * 1.3, steps=5)
-          for p in params if p.value > 0]
+ranges = [ParameterRange(p.id, *default_range(p.value, p.unit, pct=30), steps=5)
+          for p in params if p.value != 0]
 nominal = {p.id: p.value for p in params}
 variations = generate_variations(ranges, mode="oat", nominal_values=nominal)
 
-tester = RobustnessTester(doc)
-results = tester.run(variations, {p.id: p for p in params})
+results = run_on_copy(doc, variations, {p.id: p for p in params})
 
 passed = sum(1 for r in results if r.status == "PASS")
 print(f"Success rate: {passed}/{len(results)} ({passed/len(results)*100:.1f}%)")
 ```
 
 ## Validated results
+
+> **These figures were obtained with v0.1.3 and need to be re-run.** That version could report a PASS for values that never reached the model, so the rates may be too high.
 
 Tested on 5 models of varying complexity with FreeCAD 1.1 on Windows:
 
@@ -139,9 +146,9 @@ Test models sourced from the FreeCAD Rookies series by Paulo Ferreira 3D (GrabCA
 
 ## Known limitations
 
-- Only detects dimensional parameters (sketch constraints and extrusion properties). Booleans, enumerations, and placement parameters are not yet supported.
-- Does not detect parameters driven by Python expressions or linked to external files.
-- Full Factorial mode can be very slow with many parameters (exponential growth).
+- Only detects dimensional parameters. Fillets, chamfers and primitives from the Part workbench are not covered. Booleans, enumerations, and placement parameters are not yet supported.
+- Dimensions driven by an expression are skipped: vary the spreadsheet cell that drives them instead. Parameters in external files are not detected.
+- An analysis is limited to 10,000 variations, which Full Factorial mode reaches quickly (exponential growth).
 - Fillet and Chamfer features are commonly the most sensitive to parameter changes -- in the test set used, they account for most regeneration failures.
 
 ## Roadmap

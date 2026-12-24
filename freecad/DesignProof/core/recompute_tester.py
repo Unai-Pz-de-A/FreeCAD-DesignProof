@@ -6,19 +6,29 @@ Recompute Tester
 Modulo critico: aplica variaciones parametricas al modelo,
 regenera, detecta fallos, y restaura el estado original.
 
-SIEMPRE trabaja sobre una copia del archivo .FCStd para
-proteger el modelo original del usuario.
+Usa run_on_copy(), que trabaja sobre una copia temporal y no toca el
+documento del usuario. RobustnessTester modifica el documento que recibe
+(y lo restaura al terminar): usalo directamente solo sobre una copia.
 
 Uso:
-    from recompute_tester import RobustnessTester
-    tester = RobustnessTester(doc)
-    results = tester.run(variations, params_map)
+    from recompute_tester import run_on_copy
+    results = run_on_copy(doc, variations, params_map)
 """
 
 import FreeCAD as App
+import math
 import os
 import shutil
+import tempfile
 import time
+from contextlib import contextmanager
+
+# Una pieza que conserva menos de esta fraccion de su volumen (o area)
+# nominal se considera degenerada.
+DEGENERATE_RATIO = 1e-6
+
+# Ejes y planos de referencia: tienen caras, pero no son piezas.
+REFERENCE_TYPES = ("App::DatumElement", "Part::Datum")
 
 
 class VariationResult:
@@ -28,8 +38,8 @@ class VariationResult:
         self.index = index
         self.varied_param = values.pop("_varied_param", None)  # OAT: que parametro se vario
         self.values = values            # {param_id: valor}
-        self.success = False
-        self.shape_valid = False
+        self.success = False            # Regenero sin errores ni degenerar
+        self.shape_valid = False        # Pasa la comprobacion BRep
         self.volume = 0.0
         self.failed_features = []       # [(name, error_detail)]
         self.recompute_time = 0.0       # Segundos
@@ -63,9 +73,11 @@ class RobustnessTester:
         if doc is None:
             raise RuntimeError("No hay documento activo")
         self.doc = doc
-        self._nominal_volume = None
         self._cancelled = False
         self._pre_invalid = set()  # Features ya invalidos antes de empezar
+        self._results = {}         # {nombre: (medida, valor nominal)}
+        self._nominal_volume = 0.0
+        self._driven = set()       # Sketches controlados por expresiones
 
     def _record_pre_existing_errors(self):
         """
@@ -82,110 +94,204 @@ class RobustnessTester:
                   f"antes del test: {', '.join(self._pre_invalid)}")
             print(f"  Estos se excluiran del analisis de fallos.")
 
-    def _get_final_shape(self):
-        """Obtiene el Shape del ultimo objeto valido del modelo."""
-        for obj in reversed(self.doc.Objects):
-            if hasattr(obj, 'Shape') and not obj.Shape.isNull():
-                return obj
-        return None
+    def _find_result_objects(self):
+        """
+        Localiza las piezas finales del modelo: objetos con solidos que
+        ningun otro solido consume. Un sketch o un plano suelto no cuenta.
+        Si no hay solidos, usa las superficies y mide su area.
+        """
+        for elements, measure in (("Solids", "Volume"), ("Faces", "Area")):
+            names = {
+                obj.Name for obj in self.doc.Objects
+                if _shape(obj) is not None and getattr(_shape(obj), elements)
+                and obj.Name not in self._pre_invalid
+                and not any(obj.isDerivedFrom(t) for t in REFERENCE_TYPES)
+            }
+            finals = [
+                name for name in names
+                if not any(user.Name in names and user.Document == self.doc
+                           for user in self.doc.getObject(name).InList)
+            ]
+            if finals:
+                return {
+                    name: (measure,
+                           getattr(_shape(self.doc.getObject(name)), measure))
+                    for name in finals
+                }
+        return {}
 
-    def _save_original_values(self, params_map):
-        """Guarda los valores originales de todos los parametros."""
-        originals = {}
+    def _snapshot(self, params_map):
+        """Guarda el estado exacto de todo lo que el test puede modificar."""
+        snapshot = {}
         for param_id, param in params_map.items():
+            obj = self.doc.getObject(param.source_name)
+            if obj is None:
+                continue
             if param.param_type == "sketch_constraint":
-                obj = self.doc.getObject(param.source_name)
-                if obj and param.constraint_index is not None:
-                    originals[param_id] = obj.Constraints[param.constraint_index].Value
-            elif param.param_type == "feature_property":
-                obj = self.doc.getObject(param.source_name)
-                prop_name = param_id.split(".")[-1]
-                if obj and hasattr(obj, prop_name):
-                    raw = getattr(obj, prop_name)
-                    originals[param_id] = raw.Value if hasattr(raw, 'Value') else float(raw)
-        return originals
+                key = (obj.Name, None)
+                if key not in snapshot:
+                    # Tambien la geometria: tras una variacion fallida el
+                    # solver partiria de un sketch deformado.
+                    snapshot[key] = (obj.Geometry, obj.Constraints)
+            elif param.param_type == "spreadsheet_alias":
+                snapshot[(obj.Name, param.cell)] = obj.getContents(param.cell)
+            else:
+                prop = param_id.split(".")[-1]
+                snapshot[(obj.Name, prop)] = getattr(obj, prop)
+
+        # Los sketches controlados por expresiones cambian al variar su
+        # spreadsheet, aunque no tengan parametros propios.
+        self._driven = {
+            obj.Name for obj in self.doc.Objects
+            if obj.TypeId == "Sketcher::SketchObject" and obj.ExpressionEngine
+        }
+        for name in self._driven:
+            obj = self.doc.getObject(name)
+            snapshot[(name, None)] = (obj.Geometry, obj.Constraints)
+        return snapshot
+
+    def _restore(self, snapshot, names=None):
+        """Restaura el snapshot (solo los objetos en names, si se indica)."""
+        if names is not None:
+            names = names | self._driven
+        for (name, prop), saved in snapshot.items():
+            if names is not None and name not in names:
+                continue
+            obj = self.doc.getObject(name)
+            if prop is None:
+                obj.Geometry, obj.Constraints = saved
+            elif obj.TypeId == "Spreadsheet::Sheet":
+                obj.set(prop, saved)
+            else:
+                setattr(obj, prop, saved)
+
+    def _read_value(self, param):
+        """Valor actual del parametro en el modelo, en param.unit."""
+        obj = self.doc.getObject(param.source_name)
+        if param.param_type == "sketch_constraint":
+            value = obj.Constraints[param.constraint_index].Value
+            return math.degrees(value) if param.unit == "deg" else value
+        if param.param_type == "spreadsheet_alias":
+            raw = obj.get(param.cell)
+        else:
+            raw = getattr(obj, param.id.split(".")[-1])
+        return float(getattr(raw, "Value", raw))
+
+    def _write_value(self, param, value):
+        """Escribe el valor en el modelo. Lanza una excepcion si se rechaza."""
+        obj = self.doc.getObject(param.source_name)
+        if obj is None:
+            raise ValueError("object not found")
+        if param.param_type == "sketch_constraint":
+            obj.setDatum(param.constraint_index,
+                         App.Units.Quantity(value, param.unit))
+        elif param.param_type == "spreadsheet_alias":
+            obj.set(param.cell, f"={value:.10f} {param.unit}".rstrip())
+        else:
+            setattr(obj, param.id.split(".")[-1],
+                    App.Units.Quantity(value, param.unit))
 
     def _apply_values(self, values, params_map):
         """
-        Aplica un conjunto de valores de parametros al modelo.
-        Aplica parametro por parametro, registrando errores individuales
-        en vez de abortar todo si uno falla.
+        Aplica los valores que difieren del modelo actual.
+
+        Returns:
+            (errores {param_id: mensaje}, nombres de objetos modificados)
         """
-        errors = []
+        errors = {}
+        touched = set()
+        pending = {}
         for param_id, value in values.items():
-            if param_id.startswith("_"):
-                continue  # Saltar metadata (_varied_param, etc)
-            try:
+            param = params_map[param_id]
+            if not _same(self._read_value(param), value):
+                pending[param_id] = value
+
+        # Al cambiar varias cotas, un estado intermedio puede no tener
+        # solucion aunque el final si: reintentar mientras haya progreso.
+        while pending:
+            errors = {}
+            for param_id, value in pending.items():
                 param = params_map[param_id]
+                touched.add(param.source_name)
+                try:
+                    self._write_value(param, value)
+                except Exception as e:
+                    errors[param_id] = f"{type(e).__name__}: {e}"
+            if len(errors) == len(pending):
+                break
+            pending = {pid: pending[pid] for pid in errors}
 
-                if param.param_type == "sketch_constraint":
-                    obj = self.doc.getObject(param.source_name)
-                    if obj is None:
-                        errors.append(f"{param_id}: objeto no encontrado")
-                        continue
-                    unit = "deg" if param.unit == "deg" else "mm"
-                    obj.setDatum(param.constraint_index,
-                               App.Units.Quantity(value, unit))
-
-                elif param.param_type == "feature_property":
-                    obj = self.doc.getObject(param.source_name)
-                    if obj is None:
-                        errors.append(f"{param_id}: objeto no encontrado")
-                        continue
-                    prop_name = param_id.split(".")[-1]
-                    setattr(obj, prop_name, App.Units.Quantity(value, "mm"))
-
-            except Exception as e:
-                errors.append(f"{param_id}: {type(e).__name__}: {e}")
-
-        return errors
+        return errors, touched
 
     def _check_recompute(self):
         """
         Regenera el modelo y verifica el resultado.
         Solo reporta features que se vuelven Invalid DESPUES de la
         variacion (excluye los que ya estaban rotos antes).
+
+        Returns:
+            (fallos [(nombre, detalle)], shape_valid, volumen, segundos)
         """
         t0 = time.time()
         self.doc.recompute()
         recompute_time = time.time() - t0
 
-        # Detectar features NUEVAMENTE invalidos (no pre-existentes)
-        # Nota: en headless, Sketches con MapMode attachment al Origin
-        # quedan ['Touched', 'Invalid'] tras setDatum incluso si el
-        # modelo regenera correctamente. Solo ignoramos 'Invalid' para
-        # Sketches con Shape valido; para features no-Sketch (Pad, Pocket,
-        # Fillet...) un 'Invalid' es un fallo real.
-        new_failures = []
+        failures = []
         for obj in self.doc.Objects:
-            if not hasattr(obj, 'State'):
+            if obj.Name in self._pre_invalid or 'Invalid' not in obj.State:
                 continue
-            if 'Invalid' in str(obj.State) and obj.Name not in self._pre_invalid:
-                # Sketches en headless: ignorar si Shape sigue valido
-                # (bug de attachment al Origin en FreeCADcmd)
-                if 'Sketcher' in obj.TypeId:
-                    if hasattr(obj, 'Shape') and not obj.Shape.isNull() and obj.Shape.isValid():
-                        continue
-                new_failures.append((obj.Name, f"State={obj.State}"))
+            # Solo en headless, los sketches adjuntos al Origin pueden quedar
+            # 'Invalid' aunque el modelo regenere bien.
+            if not App.GuiUp and 'Sketcher' in obj.TypeId:
+                shape = _shape(obj)
+                if shape is not None and shape.isValid():
+                    continue
+            failures.append((obj.Name, f"State={obj.State}"))
 
-        # Verificar shape del resultado final
-        final_obj = self._get_final_shape()
-        shape_valid = False
+        shape_valid = True
         volume = 0.0
+        for name, (measure, nominal) in self._results.items():
+            shape = _shape(self.doc.getObject(name))
+            if shape is None:
+                failures.append((name, "Empty shape"))
+                shape_valid = False
+                continue
+            if getattr(shape, measure) <= nominal * DEGENERATE_RATIO:
+                failures.append((name, f"Degenerate shape ({measure} ~ 0)"))
+            shape_valid = shape_valid and shape.isValid()
+            if measure == "Volume":
+                volume += shape.Volume
 
-        if final_obj is not None:
-            try:
-                shape_valid = final_obj.Shape.isValid()
-                volume = final_obj.Shape.Volume
-            except Exception as e:
-                new_failures.append(
-                    (final_obj.Name, f"Shape error: {e}")
-                )
+        return failures, shape_valid, volume, recompute_time
 
-        # Criterio de exito: sin nuevos fallos Y shape valida Y volumen > 0
-        success = (len(new_failures) == 0) and shape_valid and (volume > 0)
+    def _test_variation(self, result, params_map):
+        """Aplica una variacion y rellena su VariationResult."""
+        errors, touched = self._apply_values(result.values, params_map)
+        (failures, result.shape_valid,
+         result.volume, result.recompute_time) = self._check_recompute()
 
-        return success, new_failures, shape_valid, volume, recompute_time
+        # Un valor que no ha llegado al modelo no se ha probado: no es PASS.
+        for param_id, value in result.values.items():
+            if param_id in errors:
+                continue
+            actual = self._read_value(params_map[param_id])
+            if not _same(actual, value):
+                errors[param_id] = f"value not applied (model has {actual:g})"
+
+        for param_id in errors:
+            failures.append((params_map[param_id].source_name,
+                             f"{param_id} rejected"))
+
+        result.failed_features = failures
+        result.error_message = "; ".join(
+            f"{pid}: {msg}" for pid, msg in errors.items())
+        result.success = not failures
+        if self._nominal_volume > 0:
+            result.volume_change_pct = (
+                (result.volume - self._nominal_volume)
+                / self._nominal_volume * 100
+            )
+        return touched
 
     def cancel(self):
         """Permite cancelar el test desde otro hilo (ej: GUI)."""
@@ -216,110 +322,111 @@ class RobustnessTester:
         # Registrar features ya invalidos antes de empezar
         self._record_pre_existing_errors()
 
-        # Guardar valores originales
-        originals = self._save_original_values(params_map)
+        self._results = self._find_result_objects()
+        if not self._results:
+            raise ValueError("The model has no solid or surface to check.")
+        self._nominal_volume = sum(
+            nominal for measure, nominal in self._results.values()
+            if measure == "Volume"
+        )
 
-        # Obtener volumen nominal
-        final_obj = self._get_final_shape()
-        if final_obj is not None:
-            try:
-                self._nominal_volume = final_obj.Shape.Volume
-            except Exception:
-                self._nominal_volume = None
+        snapshot = self._snapshot(params_map)
 
-        # Optimizacion OAT: detectar cuando cambia el parametro variado
-        # para evitar restaurar+recomputar entre pasos del mismo parametro
-        prev_varied = "__first__"
-
-        for i, variation in enumerate(variations):
-            if self._cancelled:
-                break
-
-            result = VariationResult(index=i, values=dict(variation))
-            curr_varied = variation.get("_varied_param")
-
-            try:
-                # En OAT, solo restaurar al nominal cuando cambiamos
-                # de parametro (no entre pasos del mismo parametro)
-                if curr_varied != prev_varied and prev_varied != "__first__":
-                    self._apply_values(originals, params_map)
-                    self.doc.recompute()
-
-                # 1. Aplicar valores (con manejo de errores por parametro)
-                apply_errors = self._apply_values(variation, params_map)
-                if apply_errors:
-                    result.error_message = "; ".join(apply_errors)
-
-                # 2. Regenerar y verificar (siempre, incluso con errores parciales)
-                (result.success, result.failed_features,
-                 result.shape_valid, result.volume,
-                 result.recompute_time) = self._check_recompute()
-
-                # 3. Calcular cambio de volumen
-                if self._nominal_volume and self._nominal_volume > 0 and result.volume > 0:
-                    result.volume_change_pct = (
-                        (result.volume - self._nominal_volume)
-                        / self._nominal_volume * 100
-                    )
-
-            except Exception as e:
-                result.success = False
-                result.error_message = f"Fatal: {type(e).__name__}: {e}"
-
-            results.append(result)
-            prev_varied = curr_varied
-
-            if callback:
-                callback(i, total, result)
-
-        # Restaurar valores originales al terminar
         try:
-            self._apply_values(originals, params_map)
+            for i, variation in enumerate(variations):
+                if self._cancelled:
+                    break
+
+                result = VariationResult(index=i, values=dict(variation))
+                touched = None  # Si algo falla, restaurar todo
+                try:
+                    touched = self._test_variation(result, params_map)
+                except Exception as e:
+                    result.success = False
+                    result.error_message = f"Fatal: {type(e).__name__}: {e}"
+
+                results.append(result)
+                if callback:
+                    callback(i, total, result)
+
+                # Cada variacion parte del modelo original, para que el
+                # resultado no dependa de las anteriores.
+                self._restore(snapshot, touched)
+        finally:
+            self._restore(snapshot)
             self.doc.recompute()
-        except Exception:
-            pass
 
         return results
 
 
-def create_working_copy(original_path):
-    """Crea una copia del archivo .FCStd para trabajar sin riesgo."""
-    base, ext = os.path.splitext(original_path)
-    copy_path = f"{base}_robustness_test{ext}"
-    shutil.copy2(original_path, copy_path)
-    return copy_path
+def _shape(obj):
+    """Shape del objeto, o None si no tiene o esta vacio."""
+    shape = getattr(obj, "Shape", None)
+    if shape is None or not hasattr(shape, "isNull") or shape.isNull():
+        return None
+    return shape
 
 
-def cleanup_working_copy(copy_path):
-    """Elimina la copia de trabajo si existe."""
-    if os.path.exists(copy_path):
-        os.remove(copy_path)
+def _same(a, b):
+    return math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6)
 
 
-def run_on_copy(original_path, variations, params_map, callback=None):
+def _has_external_links(doc):
+    return any(dep.Document != doc for obj in doc.Objects for dep in obj.OutList)
+
+
+@contextmanager
+def working_copy(doc, hidden=True):
     """
-    Ejecuta el test sobre una copia del modelo, protegiendo el original.
-    Solo funciona dentro de FreeCAD (necesita App.openDocument).
+    Abre una copia temporal del documento, con sus cambios sin guardar, y la
+    cierra y borra al salir. El documento original no se modifica.
+    """
+    # Los enlaces a otros archivos son relativos: la copia debe ir al lado.
+    parent = None
+    if doc.FileName and _has_external_links(doc):
+        parent = os.path.dirname(doc.FileName)
+    folder = None if parent else tempfile.mkdtemp(prefix="DesignProof_")
+    fd, path = tempfile.mkstemp(
+        prefix="DesignProof_", suffix=".FCStd", dir=parent or folder)
+    os.close(fd)
+
+    previous = App.ActiveDocument.Name if App.ActiveDocument else None
+    copy = None
+    try:
+        doc.saveCopy(path)
+        copy = App.openDocument(path, hidden=hidden, temporary=True)
+        App.setActiveDocument(copy.Name)
+        yield copy
+    finally:
+        if copy is not None:
+            App.closeDocument(copy.Name)
+        if previous in App.listDocuments():
+            App.setActiveDocument(previous)
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
+        elif os.path.exists(path):
+            os.remove(path)
+
+
+def run_on_copy(doc, variations, params_map, callback=None, hidden=True,
+                on_start=None):
+    """
+    Ejecuta el test sobre una copia temporal, sin tocar el original.
 
     Args:
-        original_path: Ruta al .FCStd original.
+        doc: Documento a analizar.
         variations: Lista de variaciones.
         params_map: Dict {param_id: Parameter}.
-        callback: Funcion de progreso.
+        callback: Funcion de progreso, ver RobustnessTester.run.
+        hidden: Si False, la copia se muestra en la interfaz.
+        on_start: Funcion(tester) llamada antes de empezar; permite
+                  guardar el tester para cancelarlo.
 
     Returns:
         Lista de VariationResult.
     """
-    copy_path = create_working_copy(original_path)
-    try:
-        copy_doc = App.openDocument(copy_path)
-        App.setActiveDocument(copy_doc.Name)
-
-        # Re-detectar parametros en la copia (mismos IDs, distinto doc)
-        tester = RobustnessTester(copy_doc)
-        results = tester.run(variations, params_map, callback=callback)
-
-        App.closeDocument(copy_doc.Name)
-        return results
-    finally:
-        cleanup_working_copy(copy_path)
+    with working_copy(doc, hidden) as copy:
+        tester = RobustnessTester(copy)
+        if on_start:
+            on_start(tester)
+        return tester.run(variations, params_map, callback=callback)

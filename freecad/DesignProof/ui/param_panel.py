@@ -15,7 +15,12 @@ import FreeCADGui as Gui
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.parameter_detector import detect_parameters
-from ..core.variation_engine import ParameterRange, estimate_space_size
+from ..core.variation_engine import (
+    MAX_VARIATIONS, ParameterRange, default_range, estimate_space_size
+)
+
+# 2: angles in degrees. Version 1 files stored radians labelled as degrees.
+CONFIG_VERSION = 2
 
 
 class ParameterPanel:
@@ -128,13 +133,11 @@ class ParameterPanel:
             self.table.setItem(i, 2, current_item)
 
             # Min (editable)
-            margin = max(p.value * 0.3, 1.0)
-            min_val = max(0.1, p.value - margin)
-            self.table.setItem(i, 3, QtWidgets.QTableWidgetItem(f"{min_val:.2f}"))
+            min_val, max_val = default_range(p.value, p.unit)
+            self.table.setItem(i, 3, QtWidgets.QTableWidgetItem(str(min_val)))
 
             # Max (editable)
-            max_val = p.value + margin
-            self.table.setItem(i, 4, QtWidgets.QTableWidgetItem(f"{max_val:.2f}"))
+            self.table.setItem(i, 4, QtWidgets.QTableWidgetItem(str(max_val)))
 
             # Steps
             self.table.setItem(i, 5, QtWidgets.QTableWidgetItem("5"))
@@ -176,9 +179,7 @@ class ParameterPanel:
             self.estimate_label.setText("No parameters selected")
             return
 
-        size = estimate_space_size(ranges, mode)
-        if mode == "random":
-            size = min(self.samples_spin.value(), size)
+        size = estimate_space_size(ranges, mode, self.samples_spin.value())
 
         color = "#2E7D32" if size <= 100 else "#E65100" if size <= 1000 else "#B71C1C"
         time_est = size * 0.7  # ~0.7s per variation based on our tests
@@ -199,14 +200,9 @@ class ParameterPanel:
     def _apply_margin(self, pct):
         """Apply a percentage margin to all parameter ranges."""
         for i, p in enumerate(self.params):
-            if p.unit == "deg":
-                margin = pct * 0.5  # degrees
-            else:
-                margin = max(p.value * pct / 100.0, 0.5)
-            min_val = max(0.1, p.value - margin)
-            max_val = p.value + margin
-            self.table.item(i, 3).setText(f"{min_val:.2f}")
-            self.table.item(i, 4).setText(f"{max_val:.2f}")
+            min_val, max_val = default_range(p.value, p.unit, pct)
+            self.table.item(i, 3).setText(str(min_val))
+            self.table.item(i, 4).setText(str(max_val))
         self._update_estimate()
 
     def _get_config_path(self):
@@ -223,6 +219,7 @@ class ParameterPanel:
         if not path:
             return
         config = {
+            "version": CONFIG_VERSION,
             "mode": self._get_mode(),
             "n_samples": self.samples_spin.value(),
             "parameters": [],
@@ -256,9 +253,15 @@ class ParameterPanel:
 
         # Apply parameter configs
         param_configs = {pc["id"]: pc for pc in config.get("parameters", [])}
+        old_angles = config.get("version", 1) < 2
         for i, p in enumerate(self.params):
             pc = param_configs.get(p.id)
-            if pc:
+            if pc and old_angles and p.unit == "deg":
+                App.Console.PrintWarning(
+                    f"[DesignProof] {p.label}: angle range ignored, it was "
+                    "saved by a version that misread angles.\n"
+                )
+            elif pc:
                 self.table.cellWidget(i, 0).setChecked(pc.get("included", True))
                 self.table.item(i, 3).setText(str(pc.get("min", "")))
                 self.table.item(i, 4).setText(str(pc.get("max", "")))
@@ -281,6 +284,15 @@ class ParameterPanel:
 
         mode = self._get_mode()
         n_samples = self.samples_spin.value()
+        size = estimate_space_size(ranges, mode, n_samples)
+        if size > MAX_VARIATIONS:
+            QtWidgets.QMessageBox.warning(
+                self.form, "Too many variations",
+                f"{size} variations exceed the limit of {MAX_VARIATIONS}. "
+                "Use fewer parameters or steps, or another mode."
+            )
+            return False
+
         nominal_values = {p.id: p.value for p in self.params
                          if p.id in {r.param_id for r in ranges}}
 
@@ -308,4 +320,4 @@ class ParameterPanel:
         return True
 
     def getStandardButtons(self):
-        return int(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel

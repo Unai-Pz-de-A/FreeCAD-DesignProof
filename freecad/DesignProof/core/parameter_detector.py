@@ -10,7 +10,14 @@ de extrusion, y aliases de spreadsheets.
 Uso dentro de FreeCAD:
     from parameter_detector import detect_parameters
     params = detect_parameters(App.ActiveDocument)
+
+Los parametros controlados por una expresion no se devuelven: FreeCAD
+recalcula su valor en cada recompute, asi que variarlos no tiene efecto.
+Lo que se varia es la celda del spreadsheet que los controla.
 """
+
+import math
+import re
 
 import FreeCAD as App
 
@@ -20,12 +27,56 @@ DIMENSIONAL_TYPES = {
     "Radius", "Diameter", "Angle",
 }
 
-# Propiedades de features que son longitudes modificables
-EXTRUSION_PROPS = {
-    "Part::Extrusion": [("LengthFwd", "mm")],
-    "PartDesign::Pad": [("Length", "mm")],
-    "PartDesign::Pocket": [("Length", "mm")],
-    "PartDesign::Revolution": [("Angle", "deg")],
+
+
+def _is(prop, *values):
+    """Condicion: la propiedad enumerada 'prop' tiene uno de los valores."""
+    return lambda obj: str(getattr(obj, prop, values[0])) in values
+
+
+def _second_length_active(obj):
+    """Length2 solo cuenta en extrusiones a dos lados."""
+    if str(getattr(obj, "Type", "")) == "TwoLengths":
+        return True
+    return (str(getattr(obj, "SideType", "")) == "Two sides"
+            and str(getattr(obj, "Type2", "")) == "Length")
+
+
+def _always(obj):
+    return True
+
+
+_LINEAR = [
+    ("Length", "mm", _is("Type", "Length", "TwoLengths")),
+    ("Length2", "mm", _second_length_active),
+]
+_ANGULAR = [
+    ("Angle", "deg", _is("Type", "Angle", "TwoAngles")),
+    ("Angle2", "deg", _is("Type", "TwoAngles")),
+]
+
+# Propiedades modificables por tipo de feature: (propiedad, unidad, condicion).
+# La condicion descarta las que FreeCAD ignora en la configuracion actual
+# (ej: Length de un Pocket ThroughAll), que siempre darian PASS.
+FEATURE_PROPS = {
+    "Part::Extrusion": [("LengthFwd", "mm", _always),
+                        ("LengthRev", "mm", _always)],
+    "PartDesign::Pad": _LINEAR,
+    "PartDesign::Pocket": _LINEAR,
+    "PartDesign::Revolution": _ANGULAR,
+    "PartDesign::Groove": _ANGULAR,
+    "PartDesign::Fillet": [("Radius", "mm", _always)],
+    "PartDesign::Chamfer": [("Size", "mm", _always),
+                            ("Size2", "mm", _always),
+                            ("Angle", "deg", _always)],
+    "PartDesign::Hole": [
+        ("Diameter", "mm", _is("ThreadType", "None")),
+        ("Depth", "mm", _is("DepthType", "Dimension")),
+        ("HoleCutDiameter", "mm", _always),
+        ("HoleCutDepth", "mm", _always),
+    ],
+    "PartDesign::Draft": [("Angle", "deg", _always)],
+    "PartDesign::Thickness": [("Value", "mm", _always)],
 }
 
 
@@ -33,18 +84,24 @@ class Parameter:
     """Representa un parametro dimensional modificable del modelo."""
 
     def __init__(self, param_id, source_name, param_type, label,
-                 value, unit="mm", constraint_index=None):
+                 value, unit="mm", constraint_index=None, cell=None):
         self.id = param_id              # Identificador unico (ej: "Sketch.3")
         self.source_name = source_name  # Nombre del objeto FreeCAD
-        self.param_type = param_type    # "sketch_constraint" o "feature_property"
+        self.param_type = param_type    # "sketch_constraint", "feature_property" o "spreadsheet_alias"
         self.label = label              # Descripcion legible
         self.value = value              # Valor actual (float)
-        self.unit = unit                # Unidad ("mm", "deg")
+        self.unit = unit                # Unidad ("mm", "deg" o "" sin unidad)
         self.constraint_index = constraint_index  # Indice si es constraint
+        self.cell = cell                # Celda (ej: "B2") si es spreadsheet
 
     def __repr__(self):
         name_part = f" '{self.label}'" if self.label else ""
         return (f"Parameter({self.id}{name_part} = {self.value:.2f} {self.unit})")
+
+
+def _bound_paths(obj):
+    """Propiedades de obj controladas por una expresion."""
+    return {path.lstrip(".") for path, _ in getattr(obj, "ExpressionEngine", [])}
 
 
 def _detect_sketch_constraints(doc):
@@ -54,11 +111,15 @@ def _detect_sketch_constraints(doc):
         if obj.TypeId != "Sketcher::SketchObject":
             continue
 
+        bound = _bound_paths(obj)
         for i, c in enumerate(obj.Constraints):
             if c.Type not in DIMENSIONAL_TYPES:
                 continue
             if not c.Driving:
                 continue  # Solo constraints "driving" (no de referencia)
+            if (f"Constraints[{i}]" in bound
+                    or (c.Name and f"Constraints.{c.Name}" in bound)):
+                continue
 
             # Construir identificador unico
             param_id = f"{obj.Name}.{i}"
@@ -68,14 +129,17 @@ def _detect_sketch_constraints(doc):
             else:
                 label = f"{obj.Label}.{c.Type}[{i}]"
 
-            unit = "deg" if c.Type == "Angle" else "mm"
+            # FreeCAD devuelve los angulos de los constraints en radianes
+            is_angle = c.Type == "Angle"
+            unit = "deg" if is_angle else "mm"
+            value = math.degrees(c.Value) if is_angle else c.Value
 
             params.append(Parameter(
                 param_id=param_id,
                 source_name=obj.Name,
                 param_type="sketch_constraint",
                 label=label,
-                value=c.Value,
+                value=value,
                 unit=unit,
                 constraint_index=i,
             ))
@@ -87,9 +151,14 @@ def _detect_feature_properties(doc):
     """Detecta propiedades dimensionales en features (extrusiones, etc)."""
     params = []
     for obj in doc.Objects:
-        props_to_check = EXTRUSION_PROPS.get(obj.TypeId, [])
-        for prop_name, unit in props_to_check:
-            if not hasattr(obj, prop_name):
+        if getattr(obj, "Suppressed", False):
+            continue
+
+        bound = _bound_paths(obj)
+        for prop_name, unit, is_active in FEATURE_PROPS.get(obj.TypeId, []):
+            if not hasattr(obj, prop_name) or prop_name in bound:
+                continue
+            if "ReadOnly" in obj.getEditorMode(prop_name) or not is_active(obj):
                 continue
 
             raw = getattr(obj, prop_name)
@@ -114,40 +183,54 @@ def _detect_feature_properties(doc):
     return params
 
 
-def _detect_spreadsheet_aliases(doc):
-    """Detecta aliases en spreadsheets que controlan geometria."""
-    params = []
+def _expression_text(doc):
+    """Todas las expresiones del documento, incluidas las formulas de celdas."""
+    texts = []
     for obj in doc.Objects:
-        if obj.TypeId != "Spreadsheet::Sheet":
-            continue
+        texts.extend(expr for _, expr in getattr(obj, "ExpressionEngine", []))
+        if obj.TypeId == "Spreadsheet::Sheet":
+            for cell in obj.getUsedCells():
+                content = obj.getContents(cell)
+                if content.startswith("="):
+                    texts.append(content)
+    return "\n".join(texts)
 
-        # Recorrer celdas con alias
-        if not hasattr(obj, 'getCellBinding'):
-            continue
 
-        try:
-            aliases = obj.getPropertyByName("cells")
-        except Exception:
-            pass
+def _detect_spreadsheet_aliases(doc):
+    """
+    Detecta celdas con alias que contienen un valor constante y que alguna
+    expresion utiliza. Las formulas se descartan: dependen de otras celdas.
+    """
+    params = []
+    sheets = [o for o in doc.Objects if o.TypeId == "Spreadsheet::Sheet"]
+    if not sheets:
+        return params
 
-        # Metodo alternativo: iterar propiedades dinamicas
-        for prop_name in obj.PropertiesList:
-            try:
-                alias = obj.getAlias(prop_name)
-                if alias:
-                    value = getattr(obj, prop_name, None)
-                    if isinstance(value, (int, float)):
-                        param_id = f"{obj.Name}.{alias}"
-                        params.append(Parameter(
-                            param_id=param_id,
-                            source_name=obj.Name,
-                            param_type="spreadsheet_alias",
-                            label=f"{obj.Label}.{alias}",
-                            value=float(value),
-                            unit="mm",  # Asumir mm, el usuario puede cambiar
-                        ))
-            except Exception:
+    used_names = set(re.findall(r"\w+", _expression_text(doc)))
+    units = {"Length": "mm", "Angle": "deg", "1": ""}
+
+    for obj in sheets:
+        for cell in obj.getUsedCells():
+            alias = obj.getAlias(cell)
+            if not alias or not ({alias, cell} & used_names):
                 continue
+            try:
+                quantity = App.Units.Quantity(obj.getContents(cell).lstrip("="))
+            except Exception:
+                continue  # Texto o formula
+            unit = units.get(quantity.Unit.Type)
+            if unit is None:
+                continue
+
+            params.append(Parameter(
+                param_id=f"{obj.Name}.{alias}",
+                source_name=obj.Name,
+                param_type="spreadsheet_alias",
+                label=f"{obj.Label}.{alias}",
+                value=quantity.Value,
+                unit=unit,
+                cell=cell,
+            ))
 
     return params
 

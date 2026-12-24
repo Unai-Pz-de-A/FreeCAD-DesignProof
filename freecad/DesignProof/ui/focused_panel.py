@@ -14,7 +14,9 @@ import FreeCADGui as Gui
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.parameter_detector import detect_parameters
-from ..core.variation_engine import ParameterRange, estimate_space_size
+from ..core.variation_engine import (
+    ParameterRange, default_range, estimate_space_size
+)
 from ..core.dependency_analyzer import (
     build_graph, find_related_parameters, depth_from_node,
 )
@@ -165,7 +167,7 @@ class FocusedAnalysisPanel:
             cb = QtWidgets.QCheckBox()
             cb.setChecked(False)
             cb.stateChanged.connect(self._on_selection_changed)
-            cb.stateChanged.connect(lambda state, idx=i: self._highlight_param(idx, state))
+            cb.toggled.connect(self._highlight_selected)
             self.key_table.setCellWidget(i, 0, cb)
 
             # Column 1: Parameter label (read-only)
@@ -197,6 +199,15 @@ class FocusedAnalysisPanel:
         self._update_depth_range()
         self._refresh_related()
         self._update_estimate()
+
+    def _highlight_selected(self, *args):
+        """Select in the 3D view the objects that own the checked parameters."""
+        doc = App.ActiveDocument
+        Gui.Selection.clearSelection()
+        for pid in self._get_selected_param_ids():
+            obj = doc.getObject(self.params_map[pid].source_name)
+            if obj:
+                Gui.Selection.addSelection(obj)
 
     def _on_depth_changed(self, value):
         self.depth_label.setText(f"[{value}]")
@@ -297,7 +308,7 @@ class FocusedAnalysisPanel:
     def _build_ranges(self):
         """Build ParameterRange for all included params (key + related)."""
         selected_ids = self._get_selected_param_ids()
-        var_pct = self.var_slider.value() / 100.0
+        var_pct = self.var_slider.value()
         steps = self.steps_slider.value()
 
         # Collect all params: selected + related
@@ -311,25 +322,14 @@ class FocusedAnalysisPanel:
             if not p or p.value == 0:
                 continue
 
-            abs_val = abs(p.value)
-            if p.unit == "deg":
-                margin = abs_val * var_pct * 0.5
-            else:
-                margin = max(abs_val * var_pct, 1.0)
-
-            min_val = p.value - margin
-            max_val = p.value + margin
-
-            if p.unit != "deg":
-                min_val = max(0.1, min_val)
-
+            min_val, max_val = default_range(p.value, p.unit, var_pct)
             if min_val >= max_val:
                 continue
 
             ranges.append(ParameterRange(
                 param_id=pid,
-                min_val=round(min_val, 2),
-                max_val=round(max_val, 2),
+                min_val=min_val,
+                max_val=max_val,
                 steps=steps,
                 unit=p.unit,
             ))
@@ -351,9 +351,7 @@ class FocusedAnalysisPanel:
         total_params = len(ranges)
         mode, n_samples = self._select_mode(total_params)
 
-        size = estimate_space_size(ranges, mode)
-        if mode == "random" and n_samples:
-            size = min(n_samples, size)
+        size = estimate_space_size(ranges, mode, n_samples or 100)
 
         time_est = size * 0.3  # ~0.3s per variation average
         key_count = len(selected_ids)
@@ -424,6 +422,4 @@ class FocusedAnalysisPanel:
         return True
 
     def getStandardButtons(self):
-        return int(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
-        )
+        return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel

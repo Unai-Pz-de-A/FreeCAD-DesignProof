@@ -15,9 +15,9 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.parameter_detector import detect_parameters
 from ..core.variation_engine import (
-    ParameterRange, generate_variations, estimate_space_size
+    ParameterRange, default_range, generate_variations
 )
-from ..core.recompute_tester import RobustnessTester
+from ..core.recompute_tester import run_on_copy
 from ..core.dependency_analyzer import analyze_dependencies
 from ..core.report_generator import generate_report
 
@@ -48,18 +48,19 @@ def run_analysis_dialog(ranges=None, params_map=None, mode="oat",
         for p in params:
             if p.unit == "deg" and p.value == 0:
                 continue
-            margin = max(p.value * 0.3, 1.0) if p.unit != "deg" else 15
-            mn = max(0.1, p.value - margin)
-            mx = p.value + margin
-            ranges.append(ParameterRange(p.id, round(mn, 2), round(mx, 2),
-                                        steps=5, unit=p.unit))
+            mn, mx = default_range(p.value, p.unit)
+            ranges.append(ParameterRange(p.id, mn, mx, steps=5, unit=p.unit))
         nominal_values = {p.id: p.value for p in params
                          if p.id in {r.param_id for r in ranges}}
 
     # Generate variations
-    variations = generate_variations(ranges, mode=mode,
-                                     n_samples=n_samples,
-                                     nominal_values=nominal_values)
+    try:
+        variations = generate_variations(ranges, mode=mode,
+                                         n_samples=n_samples,
+                                         nominal_values=nominal_values)
+    except ValueError as exc:
+        QtWidgets.QMessageBox.warning(None, "Too many variations", str(exc))
+        return
 
     # Progress dialog
     progress = QtWidgets.QProgressDialog(
@@ -70,9 +71,8 @@ def run_analysis_dialog(ranges=None, params_map=None, mode="oat",
     progress.setMinimumDuration(0)
     progress.setValue(0)
 
-    # Run test
-    tester = RobustnessTester(doc)
-    results = []
+    # Run the test on a temporary copy: the user's document is not modified
+    testers = []
 
     def callback(index, total, result):
         progress.setValue(index + 1)
@@ -89,10 +89,17 @@ def run_analysis_dialog(ranges=None, params_map=None, mode="oat",
             except Exception:
                 pass
         if progress.wasCanceled():
-            tester.cancel()
+            testers[0].cancel()
 
-    results = tester.run(variations, params_map, callback=callback)
-    progress.close()
+    try:
+        results = run_on_copy(doc, variations, params_map, callback=callback,
+                              hidden=not live_view, on_start=testers.append)
+    except Exception as exc:
+        App.Console.PrintError(f"[DesignProof] Analysis failed: {exc}\n")
+        QtWidgets.QMessageBox.critical(None, "Analysis failed", str(exc))
+        return
+    finally:
+        progress.close()
 
     if not results:
         QtWidgets.QMessageBox.information(None, "Cancelled", "Analysis was cancelled.")
@@ -209,7 +216,9 @@ def _show_results(results, params_map, metrics, report):
         results_table.setItem(i, 2, QtWidgets.QTableWidgetItem(varied))
         results_table.setItem(i, 3, QtWidgets.QTableWidgetItem(f"{r.volume:.0f}"))
 
-        feats = ", ".join(n for n, _ in r.failed_features)
+        feats = ", ".join(dict.fromkeys(n for n, _ in r.failed_features))
+        if r.error_message:
+            feats = f"{feats} ({r.error_message})" if feats else r.error_message
         results_table.setItem(i, 4, QtWidgets.QTableWidgetItem(feats))
 
     results_table.resizeColumnsToContents()
@@ -290,7 +299,9 @@ def _show_results(results, params_map, metrics, report):
     btn_layout = QtWidgets.QHBoxLayout()
     csv_path = report.get("csv", "")
     open_csv_btn = QtWidgets.QPushButton(f"Open CSV ({os.path.basename(csv_path)})")
-    open_csv_btn.clicked.connect(lambda: os.startfile(csv_path) if csv_path else None)
+    open_csv_btn.clicked.connect(
+        lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(csv_path))
+    )
     btn_layout.addWidget(open_csv_btn)
 
     close_btn = QtWidgets.QPushButton("Close")

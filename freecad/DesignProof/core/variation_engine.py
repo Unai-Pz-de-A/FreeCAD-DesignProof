@@ -22,6 +22,33 @@ Uso:
 import itertools
 import random
 
+# Tope de variaciones por analisis. Cada una implica un recompute, y un
+# factorial sin limite agota la memoria antes de empezar.
+MAX_VARIATIONS = 10000
+
+
+def default_range(value, unit="mm", pct=30):
+    """
+    Rango (min, max) de +/-pct% alrededor de value, sin cambiar de signo.
+
+    Los angulos usan un margen absoluto de pct/2 grados (30% -> +/-15 deg),
+    porque un porcentaje de un angulo no es una medida comparable.
+    """
+    if value == 0:
+        return (0.1, 1.0)
+
+    size = abs(value)
+    if unit == "deg":
+        low, high = max(0.1, size - pct * 0.5), size + pct * 0.5
+        if size <= 360:
+            high = min(high, 360.0)
+        low = min(low, size)
+    else:
+        low, high = size * (1 - pct / 100.0), size * (1 + pct / 100.0)
+
+    low, high = round(low, 4), round(high, 4)
+    return (low, high) if value > 0 else (-high, -low)
+
 
 class ParameterRange:
     """Define el rango de variacion de un parametro."""
@@ -168,6 +195,13 @@ def generate_variations(ranges, mode="oat", n_samples=100, seed=42,
     if not ranges:
         return []
 
+    size = estimate_space_size(ranges, mode, n_samples)
+    if size > MAX_VARIATIONS:
+        raise ValueError(
+            f"{size} variations exceed the limit of {MAX_VARIATIONS}. "
+            "Use fewer parameters or steps, or another mode."
+        )
+
     if mode == "oat":
         variations = _generate_oat(ranges, nominal_values)
     elif mode == "factorial":
@@ -180,7 +214,7 @@ def generate_variations(ranges, mode="oat", n_samples=100, seed=42,
     return variations
 
 
-def estimate_space_size(ranges, mode="factorial"):
+def estimate_space_size(ranges, mode="factorial", n_samples=100):
     """
     Estima el tamano del espacio de variaciones sin generarlas.
     Util para advertir al usuario antes de lanzar un factorial grande.
@@ -193,7 +227,7 @@ def estimate_space_size(ranges, mode="factorial"):
             size *= r.steps
         return size
     elif mode == "random":
-        return min(100, estimate_space_size(ranges, "factorial"))
+        return min(n_samples, estimate_space_size(ranges, "factorial"))
     return 0
 
 
