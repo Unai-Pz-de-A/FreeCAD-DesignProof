@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Dimension Map**: how much of the part each dimension moves, measured on a copy of the model, and which features and dimensions depend on it. Pointing at a dimension shows it in the 3D view, with the faces that it moves.
 - Parameters from Groove, Fillet, Chamfer, Hole, Draft and Thickness, the second length of Pad and Pocket, and `LengthRev` of Part extrusions.
 - Parameters from VarSets, PropertyBags, patterns and primitives of the Part and PartDesign workbenches.
 - Warning when the original model already contains features with errors.

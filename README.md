@@ -48,6 +48,15 @@ With all the dimensions changing at once.
 
 ![Results with all dimensions at once](Resources/screenshots/03_all_at_once.png)
 
+### Find the dimensions that hold the design
+Each circle is a dimension, and its size is how much of the part it moves.
+
+![Dimension map](Resources/screenshots/05_dimension_map.png)
+
+Point at one to see it in the model, with the faces that it moves in orange.
+
+![A dimension highlighted in the 3D view](Resources/screenshots/06_dimension_in_3d.png)
+
 ### Model metrics
 ![Model metrics window](Resources/screenshots/04_model_metrics.png)
 
@@ -55,6 +64,7 @@ With all the dimensions changing at once.
 
 - **Automatic parameter detection** -- Sketch constraints (Distance, DistanceX, DistanceY, Radius, Diameter, Angle), feature dimensions (Extrusion, Pad, Pocket, Revolution, Groove, Fillet, Chamfer, Hole, Draft, Thickness, patterns), primitives (boxes, cylinders, cones, spheres, ellipsoids, tori and prisms), and the spreadsheet cells with an alias, VarSet and PropertyBag variables that drive the model.
 - **Four kinds of test** -- One dimension at a time, all at once, random combinations, and every combination.
+- **Dimension map** -- Which dimensions the design depends on, how they relate to each other and where they are in the model.
 - **One panel** -- Search the dimensions, change them all by the same percentage or set the limits of each one. The settings are saved next to the model and recovered the next time.
 - **Safe ranges** -- How far each dimension can move before something fails, or how much each one affects the success rate.
 - **Design intent hint** -- Flags variations that regenerate but end up with a different topology.
@@ -79,6 +89,16 @@ This approach isolates the effect of each parameter, making it straightforward t
 - **Random combinations** (random sampling) -- A random subset of those combinations.
 - **All dimensions at once** (robustness curve) -- Varies all the parameters at once by ±1%, 5%, 10%, 30%, 50% and 80%, and reports the success rate at each step. It uses a two-level fractional factorial design, with at most 128 variations per step for up to 127 parameters.
 
+### Dimension map
+
+The dependency tree alone does not tell which dimensions matter: all the dimensions of a sketch have the same dependencies, although one may move half the part and another nothing. So the map measures it. It changes each dimension by 1% (0.5° for angles) on a temporary copy, recomputes, and compares every face and sketch with the original.
+
+- **Size of the circle** -- Percentage of the surface of the part whose faces move. A face that only gets longer or shorter does not count.
+- **Features** -- Those whose own geometry changes, not all the ones that come later in the tree.
+- **Breaks** -- The model does not survive a change of 1% or 0.1% in either direction.
+
+It describes small changes around the current values. For big ones, use **Test Model**.
+
 ## Methodology
 
 | Source | What DesignProof uses |
@@ -94,6 +114,7 @@ What differs from the papers, or does not come from them:
 - **Design intent** was checked by hand in Aranburu et al. DesignProof only compares the number of solids, faces, edges and vertices with the original. A change is a reason to look at that variation, not proof of an error, and some losses of intent (e.g. a hole that stops being concentric) do not change the topology.
 - **Invalid shapes** are reported as WARNING and do not count as a success. Aranburu et al. count system warnings as successes.
 - **Angles** vary by half the percentage, in degrees (30% is ±15°). Nerenst et al. apply the percentage to every dimension.
+- **The dimension map** is DesignProof's own.
 - **Graph metrics** are not comparable with Table 2 of Aranburu et al., which does not give the formulas for Li entropy and average node connectivity.
 - **Edge names** -- FreeCAD 1.1 can rename the edges of a model during its first recomputes after editing or opening it, which can break a fillet on its own. DesignProof first recomputes the copy until the names are stable, so that this is not blamed on a dimension. Long feature trees need more passes.
 - **Models with errors** -- features that already fail in the original model are listed as a warning and left out of the count. Repair them before trusting the results.
@@ -122,11 +143,18 @@ In the panel:
 - Dimensions with a value of 0 are not checked at first.
 - Sketch dimensions without a name show the number they have in the Sketcher, such as *Radius (4)*. Give them a name in the sketch to recognize them more easily.
 
+To see which dimensions matter most, click **Dimension Map**. It measures them one by one, which takes about as long as recomputing the model once per dimension.
+
+- **Point at a circle**, or at a row of the list, to see that dimension in the model. The features that change with it are framed in orange, and the dimensions it depends on have a dotted outline.
+- **Click it** to keep it selected while you turn the model.
+- **Ctrl + mouse wheel** zooms the map, and dragging moves it.
+
 ### Toolbar commands
 
 | Command | Description |
 |---------|-------------|
 | Test Model | Choose what to vary and test the model |
+| Dimension Map | Which dimensions the design depends on, and where they are |
 | Model Metrics | Complexity, loose sketches and dependencies between features |
 
 ### Headless usage

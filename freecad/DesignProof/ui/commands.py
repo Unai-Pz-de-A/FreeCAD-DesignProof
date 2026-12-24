@@ -32,6 +32,25 @@ class CmdTestModel:
         show_panel()
 
 
+class CmdDimensionMap:
+    """Command: Show which dimensions the design depends on."""
+
+    def GetResources(self):
+        return {
+            "Pixmap": asIcon("dimension_map"),
+            "MenuText": "Dimension Map",
+            "ToolTip": "See which dimensions the design depends on, and find "
+                       "them in the model",
+        }
+
+    def IsActive(self):
+        return App.ActiveDocument is not None
+
+    def Activated(self):
+        from .map_dialog import show_map
+        show_map()
+
+
 class CmdModelMetrics:
     """Command: Show model complexity metrics."""
 

@@ -134,8 +134,17 @@ def cell(text, tip="", icon=None, data=None):
     return item
 
 
+def centered(widget):
+    """Center a thin widget vertically inside a table cell."""
+    holder = QtWidgets.QWidget()
+    layout = QtWidgets.QVBoxLayout(holder)
+    layout.setContentsMargins(4, 0, 12, 0)
+    layout.addWidget(widget, 0, QtCore.Qt.AlignVCenter)
+    return holder
+
+
 class Bar(QtWidgets.QWidget):
-    """Horizontal bar split in colored parts: [(amount, status), ...].
+    """Horizontal bar split in colored parts: [(amount, status or color), ...].
     Without status, the part stays empty."""
 
     def __init__(self, parts, height=10):
@@ -158,7 +167,7 @@ class Bar(QtWidgets.QWidget):
             width = self.width() * amount / total
             if status:
                 painter.fillRect(QtCore.QRectF(x, 0, width, self.height()),
-                                 QtGui.QColor(COLORS[status]))
+                                 QtGui.QColor(COLORS.get(status, status)))
             x += width
 
 

@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -26,6 +27,7 @@ import Sketcher  # noqa: E402
 from FreeCAD import Vector as V  # noqa: E402
 
 from freecad.DesignProof.core import dependency_analyzer as da  # noqa: E402
+from freecad.DesignProof.core.influence import measure_influence  # noqa: E402
 from freecad.DesignProof.core.parameter_detector import (  # noqa: E402
     detect_parameters, readable_name)
 from freecad.DesignProof.core.recompute_tester import (  # noqa: E402
@@ -435,6 +437,70 @@ class ModelTest(unittest.TestCase):
         summary = rg.summarize(results)
         self.assertIn("already failed", rg.generate_summary_text(summary))
         self.assertIsNotNone(loose)
+
+    # --- Influencia ---
+
+    def influence(self):
+        return measure_influence(self.doc, list(self.params().values()))
+
+    def test_influence_measures_moved_surface(self):
+        self.box()  # 20 x 10 x 5: area 700
+        result = self.influence()
+        # Cada cota mueve la cara opuesta al origen
+        for pid, area in ((f"Sketch.{self.width}", 50),
+                          (f"Sketch.{self.height}", 100), ("Pad.Length", 200)):
+            self.assertAlmostEqual(result.influences[pid].share, area / 700)
+            self.assertEqual(len(result.influences[pid].faces), 1)
+        self.assertEqual(result.ranking()[0].param.id, "Pad.Length")
+        self.assertEqual(result.weight("Pad.Length"), 1)
+        self.assertAlmostEqual(self.body.Shape.Volume, 1000)
+        self.assertEqual(len(App.listDocuments()), 1)
+
+    def test_influence_follows_dependencies(self):
+        pad = self.box()
+        top = next(i for i, face in enumerate(pad.Shape.Faces, 1)
+                   if face.CenterOfMass.z > 4.99)
+        cut = self.body.newObject("Sketcher::SketchObject", "Cut")
+        cut.AttachmentSupport = [(pad, f"Face{top}")]
+        cut.MapMode = "FlatFace"
+        self.doc.recompute()
+        cut.addGeometry(Part.Circle(V(5, 5, 0), V(0, 0, 1), 2), False)
+        diameter = cut.addConstraint(C('Diameter', 0, 4))
+        self.feature("Pocket", Profile=cut, Type="ThroughAll")
+        self.doc.recompute()
+        result = self.influence()
+        hole = f"Cut.{diameter}"
+        # El grosor sube el sketch del taladro, pero el ancho no lo toca
+        self.assertIn("Cut", result.influences["Pad.Length"].features)
+        self.assertEqual(result.influences[f"Sketch.{self.width}"].features,
+                         {"Sketch", "Pad"})
+        self.assertEqual(result.influences[hole].features, {"Cut", "Pocket"})
+        self.assertEqual(result.depends_on(hole), {"Pad.Length"})
+
+    def test_influence_of_a_shift(self):
+        points = [(5, 0), (25, 0), (25, 10), (5, 10)]
+        for i in range(4):
+            self.sketch.addGeometry(Part.LineSegment(
+                V(*points[i], 0), V(*points[(i + 1) % 4], 0)), False)
+        for i in range(4):
+            self.sketch.addConstraint(C('Coincident', i, 2, (i + 1) % 4, 1))
+        self.sketch.addConstraint([
+            C('Horizontal', 0), C('Vertical', 1), C('Horizontal', 2),
+            C('Vertical', 3), C('PointOnObject', 0, 1, -1),
+            C('DistanceX', 0, 1, 0, 2, 20), C('DistanceY', 1, 1, 1, 2, 10)])
+        place = self.sketch.addConstraint(C('DistanceX', -1, 1, 0, 1, 5))
+        self.feature("Pad", Profile=self.sketch, Length=5)
+        self.doc.recompute()
+        moved = self.influence().influences[f"Sketch.{place}"]
+        self.assertTrue(moved.shifts)
+        self.assertEqual(moved.share, 0)
+
+    def test_influence_of_a_fragile_dimension(self):
+        self.box()
+        with mock.patch.object(RobustnessTester, "_check_recompute",
+                               return_value=([("Pad", "x")], False, 0.0, 0.0)):
+            result = self.influence()
+        self.assertTrue(all(i.breaks for i in result.influences.values()))
 
     def test_robustness_curve(self):
         pad = self.box()

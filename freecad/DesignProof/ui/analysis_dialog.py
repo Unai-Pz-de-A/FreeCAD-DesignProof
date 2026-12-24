@@ -21,8 +21,8 @@ from ..core.recompute_tester import run_on_copy
 from ..core.report_generator import generate_report, summarize
 from ..core.variation_engine import generate_variations
 from .common import (
-    COLORS, STATUS_NAMES, Bar, RangePlot, cell, clear_selection, dot_icon,
-    duration, heading, note, number, object_label, plural, select_object, table
+    COLORS, STATUS_NAMES, Bar, RangePlot, cell, centered, clear_selection,
+    dot_icon, duration, heading, note, number, object_label, plural, select_object, table
 )
 
 RATING_NAMES = {
@@ -304,7 +304,7 @@ class ResultsDialog(QtWidgets.QDialog):
         widget.setRowCount(len(levels))
         for row, (level, rate) in enumerate(levels.items()):
             widget.setItem(row, 0, cell(f"\u00b1{level}%"))
-            widget.setCellWidget(row, 1, _centered(
+            widget.setCellWidget(row, 1, centered(
                 Bar([(rate, "PASS"), (100 - rate, "FAIL")])))
             widget.setItem(row, 2, cell(f"{rate:.0f}%"))
             widget.setRowHeight(row, 30)
@@ -323,7 +323,7 @@ class ResultsDialog(QtWidgets.QDialog):
             widget.setItem(row, 2, cell(f"{effect:.0f} points"))
             bar = Bar([(effect, "WARNING"), (100 - effect, None)])
             bar.setMinimumWidth(170)
-            widget.setCellWidget(row, 3, _centered(bar))
+            widget.setCellWidget(row, 3, centered(bar))
             widget.setRowHeight(row, 30)
         self._tab("Dimensions",
                   "How many points the percentage of tests that pass changes "
@@ -452,12 +452,3 @@ class ResultsDialog(QtWidgets.QDialog):
         clear_selection()
         from .param_panel import show_panel
         show_panel()
-
-
-def _centered(widget):
-    """Center a thin widget vertically inside a table cell."""
-    holder = QtWidgets.QWidget()
-    layout = QtWidgets.QVBoxLayout(holder)
-    layout.setContentsMargins(4, 0, 12, 0)
-    layout.addWidget(widget, 0, QtCore.Qt.AlignVCenter)
-    return holder

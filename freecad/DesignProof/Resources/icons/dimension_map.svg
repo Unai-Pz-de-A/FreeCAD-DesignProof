@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+<!-- SPDX-FileNotice: Part of the DesignProof addon. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- One big node that drives three smaller ones -->
+  <path d="M22 24 L48 12 M22 24 L50 36 M22 24 L30 54" stroke="#888" stroke-width="4" fill="none"/>
+  <circle cx="22" cy="24" r="16" fill="#FF9800"/>
+  <circle cx="50" cy="11" r="7" fill="#4A90D9"/>
+  <circle cx="51" cy="37" r="9" fill="#4A90D9"/>
+  <circle cx="30" cy="55" r="6" fill="#4A90D9"/>
+</svg>

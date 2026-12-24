@@ -326,6 +326,26 @@ class RobustnessTester:
         """Permite cancelar el test desde otro hilo (ej: GUI)."""
         self._cancelled = True
 
+    def prepare(self):
+        """Estabiliza el modelo y toma como referencia su estado actual."""
+        # Recompute inicial para revelar errores latentes (ej: Origin
+        # no cargado en headless que hace que Sketches attached fallen)
+        self.doc.recompute()
+        self._settle_names()
+
+        # Registrar features ya invalidos antes de empezar
+        self._record_pre_existing_errors()
+
+        self._results = find_result_objects(self.doc, self._pre_invalid)
+        self._topology = self._read_topology()
+        self._effective = self._effective_features()
+        if not self._results:
+            raise ValueError("The model has no solid or surface to check.")
+        self._nominal_volume = sum(
+            nominal for measure, nominal in self._results.values()
+            if measure == "Volume"
+        )
+
     def run(self, variations, params_map, callback=None):
         """
         Ejecuta el test de robustez completo.
@@ -344,24 +364,8 @@ class RobustnessTester:
         results = Results()
         total = len(variations)
 
-        # Recompute inicial para revelar errores latentes (ej: Origin
-        # no cargado en headless que hace que Sketches attached fallen)
-        self.doc.recompute()
-        self._settle_names()
-
-        # Registrar features ya invalidos antes de empezar
-        self._record_pre_existing_errors()
+        self.prepare()
         results.pre_invalid = sorted(self._pre_invalid)
-
-        self._results = find_result_objects(self.doc, self._pre_invalid)
-        self._topology = self._read_topology()
-        self._effective = self._effective_features()
-        if not self._results:
-            raise ValueError("The model has no solid or surface to check.")
-        self._nominal_volume = sum(
-            nominal for measure, nominal in self._results.values()
-            if measure == "Volume"
-        )
 
         # Cada variacion es una transaccion que se deshace al terminar. Asi
         # todas parten del modelo original, incluidas la forma de los sketches

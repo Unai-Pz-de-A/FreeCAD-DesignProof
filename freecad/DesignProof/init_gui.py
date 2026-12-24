@@ -13,12 +13,16 @@ class DesignProofWorkbench(Gui.Workbench):
 
     def Initialize(self):
         try:
-            from .ui.commands import CmdModelMetrics, CmdTestModel
+            from .ui.commands import (
+                CmdDimensionMap, CmdModelMetrics, CmdTestModel
+            )
 
             Gui.addCommand("DesignProof_TestModel", CmdTestModel())
+            Gui.addCommand("DesignProof_DimensionMap", CmdDimensionMap())
             Gui.addCommand("DesignProof_ModelMetrics", CmdModelMetrics())
 
-            commands = ["DesignProof_TestModel", "DesignProof_ModelMetrics"]
+            commands = ["DesignProof_TestModel", "DesignProof_DimensionMap",
+                        "DesignProof_ModelMetrics"]
             self.appendToolbar("DesignProof", commands)
             self.appendMenu("DesignProof", commands)
         except Exception as exc:
