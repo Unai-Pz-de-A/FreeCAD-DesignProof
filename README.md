@@ -219,7 +219,7 @@ All dimensions at once (robustness curve), success rate at each level:
 
 Version 0.1.3 reported 100% for the first four models. Those figures were wrong, see the [changelog](CHANGELOG.md).
 
-The Rookies models come from the FreeCAD Rookies series by Paulo Ferreira 3D (GrabCAD). The table was measured on FreeCAD 1.1.3; other versions give somewhat different figures. The automated tests pass on 1.1.3 and 26.3, on Windows. Not yet tested on Linux or macOS -- feedback is welcome.
+The Rookies models come from the FreeCAD Rookies series by Paulo Ferreira 3D (GrabCAD). The table was measured on FreeCAD 1.1.3; on 26.3 the success rates of the first table are the same and those of the second differ by up to 6 points. The automated tests pass on both versions, on Windows. Not yet tested on Linux or macOS -- feedback is welcome.
 
 ## Known limitations
 
