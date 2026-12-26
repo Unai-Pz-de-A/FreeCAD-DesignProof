@@ -80,7 +80,7 @@ In the default test, **One dimension at a time** (OAT), each parameter is varied
 The analysis runs on a temporary copy of the document, so your model is never modified. Each variation ends in one of three states. The window and the CSV file use different words for them:
 
 - **Passed** (`PASS`) -- Every feature regenerates and the resulting parts are valid.
-- **Invalid shape** (`WARNING`) -- The model regenerates, but the final shape does not pass FreeCAD's validity check.
+- **Invalid shape** (`WARNING`) -- The model regenerates, but the final shape does not pass FreeCAD's validity check, or the part has a different number of solids because it split into pieces.
 - **Failed** (`FAIL`) -- A feature fails, a value is rejected, or a part disappears or collapses to zero volume.
 
 This approach isolates the effect of each parameter, making it straightforward to pinpoint which dimensions and features are fragile. It does not find failures that only appear when several dimensions change together. For that, use one of the other tests:
@@ -112,6 +112,7 @@ What differs from the papers, or does not come from them:
 
 - **One dimension at a time, the safe ranges and the rating labels** (Excellent to Critical) are DesignProof's own. The rating is only a guide: the same model gets a different one depending on the kind of test and the ranges.
 - **Design intent** was checked by hand in Aranburu et al. DesignProof only compares the number of solids, faces, edges and vertices with the original. A change is a reason to look at that variation, not proof of an error, and some losses of intent (e.g. a hole that stops being concentric) do not change the topology.
+- **Silent failures**, in which nothing fails but the geometry is wrong, are what Otto and Mandorli (2024) call type II dormant deficiencies. DesignProof detects some of them: invalid shapes, parts in pieces, features that stop having an effect and changes in the number of faces or edges. Whether the result is still the part you want is for you to judge.
 - **Invalid shapes** are reported as WARNING and do not count as a success. Aranburu et al. count system warnings as successes.
 - **Angles** vary by half the percentage, in degrees (30% is ±15°). Nerenst et al. apply the percentage to every dimension.
 - **The dimension map** is DesignProof's own.
@@ -159,7 +160,13 @@ To see which dimensions matter most, click **Dimension Map**. It measures them o
 
 ### Headless usage
 
-DesignProof can also be used from FreeCAD's command line (`FreeCADcmd`) for batch processing:
+`scripts/designproof_score.py` tests a model without the interface and writes the results as JSON, for batches of models or continuous integration:
+
+```bash
+DESIGNPROOF_MODEL=part.FCStd DESIGNPROOF_OUT=part.json freecadcmd scripts/designproof_score.py
+```
+
+The options are described at the top of the script. To build your own analysis, use the modules directly:
 
 ```python
 import sys
@@ -193,7 +200,7 @@ Tested with FreeCAD 1.1.3 on Windows. One dimension at a time (OAT, ±30%, 5 ste
 
 | Model | Type | Parameters | Variations | Success rate | Warnings | Rating |
 |-------|------|-----------|------------|--------------|----------|--------|
-| Bracket (Rookies060) | PartDesign | 27 | 109 | 78.0% | 0 | GOOD |
+| Bracket (Rookies060) | PartDesign | 27 | 109 | 76.1% | 2 | GOOD |
 | Flange (Rookies062) | PartDesign | 16 | 65 | 95.4% | 0 | EXCELLENT |
 | Lever (Rookies063) | PartDesign | 22 | 89 | 77.5% | 6 | GOOD |
 | Part (Rookies064) | Part WB | 23 | 93 | 95.7%* | 0 | EXCELLENT |
@@ -203,7 +210,7 @@ All dimensions at once (robustness curve), success rate at each level:
 
 | Model | ±1% | ±5% | ±10% | ±30% | ±50% | ±80% |
 |-------|-----|-----|------|------|------|------|
-| Bracket | 91.4% | 19.5% | 3.1% | 0% | 0% | 0% |
+| Bracket | 91.4% | 18.8% | 3.1% | 0% | 0% | 0% |
 | Flange | 100% | 79.7% | 75.0% | 55.5% | 35.2% | 16.4% |
 | Lever | 100% | 39.8% | 24.2% | 6.2% | 3.1% | 1.6% |
 | TestModel | 100% | 100% | 100% | 31.2% | 28.1% | 10.9% |
@@ -212,7 +219,7 @@ All dimensions at once (robustness curve), success rate at each level:
 
 Version 0.1.3 reported 100% for the first four models. Those figures were wrong, see the [changelog](CHANGELOG.md).
 
-The Rookies models come from the FreeCAD Rookies series by Paulo Ferreira 3D (GrabCAD). Not yet tested on FreeCAD 26.3, Linux or macOS -- feedback is welcome.
+The Rookies models come from the FreeCAD Rookies series by Paulo Ferreira 3D (GrabCAD). The table was measured on FreeCAD 1.1.3; other versions give somewhat different figures. The automated tests pass on 1.1.3 and 26.3, on Windows. Not yet tested on Linux or macOS -- feedback is welcome.
 
 ## Known limitations
 
@@ -224,14 +231,14 @@ The Rookies models come from the FreeCAD Rookies series by Paulo Ferreira 3D (Gr
 
 ## Roadmap
 
-The goal is for DesignProof to become a comprehensive design verification toolkit. Future directions:
+DesignProof answers one question: **does this design survive a change?** Next steps:
 
-- Geometric validation (self-intersections, degenerate edges)
-- Manufacturability checks (wall thickness, draft angles, undercuts)
-- Tolerance stack-up analysis
-- Assembly verification (interference, clearance)
-- Design rule engine (configurable checks)
-- Batch processing and HTML/PDF reports
+- **Why it breaks and how to fix it** -- Fragile references, redundant constraints and weak sketches, with a suggestion for each one
+- **Your own requirements** -- Limits that must hold in every variation, such as a clearance, a wall or a mass
+- **Beyond regenerating** -- Whether the part can still be manufactured, and the assembly still fits, when a dimension changes
+- **Reports and batches** -- A report to share, and many models at once
+
+Checks of a single state of the model are already covered by other addons, such as [DFM](https://github.com/ryankembrey/FreeCAD-DFM-Workbench) for manufacturability and [ClashCheck](https://github.com/MoheyElbaz/FreeCAD-ClashCheck) for interferences. DesignProof aims to work with them, not to repeat them.
 
 All ideas are welcome -- open an [issue](https://github.com/Unai-Pz-de-A/FreeCAD-DesignProof/issues) or see [Contributing](#contributing) below.
 
@@ -242,6 +249,8 @@ All ideas are welcome -- open an [issue](https://github.com/Unai-Pz-de-A/FreeCAD
 - Nerenst, T. B., Ebro, M., Nielsen, M. H., Eifler, T., & Nielsen, K. L. (2023). *"Parametric CAD Modeling: New Principles for Robust Sketch Constraints."* Computer-Aided Design & Applications, 20(1), 56-81. [PDF](https://www.cad-journal.net/files/vol_20/CAD_20(1)_2023_56-81.pdf)
 
 - Company, P., Contero, M., Camba, J. D., Aranburu, A., & Justel, D. (2025). *"A Hierarchical Multilevel Modeling Framework for the Creation of High-Quality Solid Models in Parametric Feature-Based CAD Systems."* Computer-Aided Design & Applications, 22(2), 229-244. [DOI: 10.14733/cadaps.2025.229-244](https://doi.org/10.14733/cadaps.2025.229-244)
+
+- Otto, H. E., & Mandorli, F. (2024). *"Dormant deficiency: a novel concept to direct cause-effect CAD model analysis."* Research in Engineering Design, 35, 43-71. [DOI: 10.1007/s00163-023-00423-5](https://doi.org/10.1007/s00163-023-00423-5)
 
 - Davis, D. (2014). *"Quantitatively Analysing Parametric Models."* International Journal of Architectural Computing, 12(3), 307-319. [DOI: 10.1260/1478-0771.12.3.307](https://doi.org/10.1260/1478-0771.12.3.307)
 

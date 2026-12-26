@@ -6,26 +6,33 @@ Tests del nucleo de DesignProof. Se ejecutan dentro de FreeCAD:
     freecadcmd tests/run_tests.py
 """
 
+import json
 import math
 import os
+import runpy
 import sys
 import tempfile
 import unittest
 from unittest import mock
+from xml.etree import ElementTree
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import freecad  # noqa: E402
 
-# Probar este repositorio, no la version instalada en Mod
+# Probar este repositorio, no la version instalada en Mod, que FreeCAD ya ha
+# importado al arrancar
 freecad.__path__.insert(0, os.path.join(ROOT, "freecad"))
+for name in [m for m in sys.modules if m.startswith("freecad.DesignProof")]:
+    del sys.modules[name]
 
 import FreeCAD as App  # noqa: E402
 import Part  # noqa: E402
 import Sketcher  # noqa: E402
 from FreeCAD import Vector as V  # noqa: E402
 
+from freecad.DesignProof import __version__  # noqa: E402
 from freecad.DesignProof.core import dependency_analyzer as da  # noqa: E402
 from freecad.DesignProof.core.influence import measure_influence  # noqa: E402
 from freecad.DesignProof.core.parameter_detector import (  # noqa: E402
@@ -306,6 +313,39 @@ class ModelTest(unittest.TestCase):
         self.assertEqual((same.status, broken.status), ("PASS", "PASS"))
         self.assertTrue(same.same_topology)
         self.assertFalse(broken.same_topology)
+
+    def test_part_in_pieces_is_not_a_pass(self):
+        self.box()  # 20 x 10 x 5
+        cut = self.body.newObject("Sketcher::SketchObject", "Cut")
+        cut.addGeometry(Part.Circle(V(10, 5, 0), V(0, 0, 1), 3), False)
+        diameter = cut.addConstraint(C('Diameter', 0, 6))
+        self.feature("Pocket", Profile=cut, Type="ThroughAll", Reversed=True)
+        self.doc.recompute()
+        self.assertLess(self.body.Shape.Volume, 990)
+        hole, split = self.run_values(f"Cut.{diameter}", 8, 12)
+        self.assertEqual((hole.status, hole.split), ("PASS", []))
+        self.assertEqual(split.status, "WARNING")
+        self.assertEqual(split.split, [("Body", 1, 2)])
+        self.assertEqual(rg.summarize([hole, split])["split"], 1)
+
+    def test_score_script(self):
+        self.box()
+        folder = tempfile.mkdtemp()
+        model, out = os.path.join(folder, "m.FCStd"), os.path.join(folder, "r.json")
+        self.doc.saveAs(model)
+        with mock.patch.dict(os.environ, DESIGNPROOF_MODEL=model, DESIGNPROOF_OUT=out):
+            with mock.patch.dict(sys.modules):  # El script los vuelve a cargar
+                runpy.run_path(os.path.join(
+                    ROOT, "scripts", "designproof_score.py"))
+        with open(out, encoding="utf-8") as f:
+            report = json.load(f)
+        self.assertEqual(report["success_rate"], 100)
+        self.assertEqual(report["tests"], 13)
+        self.assertEqual(report["dimensions"], 3)
+
+    def test_version_matches_the_package(self):
+        root = ElementTree.parse(os.path.join(ROOT, "package.xml")).getroot()
+        self.assertEqual(root.findtext("{*}version"), __version__)
 
     def test_edge_references_survive_and_recover(self):
         pad = self.box()

@@ -143,6 +143,7 @@ def summarize(results):
         "failed": failed,
         "success_rate": round(success_rate, 2),
         "rating": rate_robustness(success_rate),
+        "split": sum(1 for r in results if r.split),
         "same_topology": sum(1 for r in results if r.same_topology),
         "success_by_level": success_by_level(results),
         "robust_ranges": robust_ranges(results),
@@ -181,8 +182,9 @@ def generate_csv(results, params_map, output_path):
         # Datos
         for r in results:
             failed_str = "; ".join(
-                f"{name}: {detail}" for name, detail in r.failed_features
-            ) if r.failed_features else ""
+                [f"{name}: {detail}" for name, detail in r.failed_features]
+                + [f"{name}: {before} -> {now} solids"
+                   for name, before, now in r.split])
 
             row = [
                 r.index,
@@ -229,6 +231,9 @@ def generate_summary_text(summary, metrics=None):
     lines.append(f"  Success rate:        {rate:.1f}%")
     lines.append(f"  Same topology:       {summary['same_topology']} "
                  f"of {summary['passed']} passed")
+    if summary["split"]:
+        lines.append(f"  Part in pieces:      {summary['split']} "
+                     "(the number of solids changes)")
     lines.append(f"  Avg recompute time:  {summary['avg_recompute_time']:.4f} s")
     lines.append("")
 

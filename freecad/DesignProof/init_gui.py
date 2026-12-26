@@ -3,12 +3,13 @@
 
 import FreeCADGui as Gui
 
+from . import __version__
 from .resources import asIcon
 
 
 class DesignProofWorkbench(Gui.Workbench):
     MenuText = "DesignProof"
-    ToolTip = "Proof-test your parametric CAD models"
+    ToolTip = f"Proof-test your parametric CAD models (v{__version__})"
     Icon = asIcon("workbench")
 
     def Initialize(self):

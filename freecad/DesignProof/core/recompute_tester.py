@@ -63,6 +63,7 @@ class VariationResult:
         self.volume_change_pct = 0.0    # Cambio de volumen vs nominal
         self.same_topology = None       # Solo en PASS: mismas caras, aristas...
         self.lost_features = []         # Solo en PASS: dejan de cambiar la pieza
+        self.split = []                 # [(pieza, solidos antes, solidos ahora)]
 
     @property
     def label(self):
@@ -75,10 +76,10 @@ class VariationResult:
 
     @property
     def status(self):
-        if self.success and self.shape_valid:
+        if self.success and self.shape_valid and not self.split:
             return "PASS"
-        elif self.success and not self.shape_valid:
-            return "WARNING"  # Regenero pero shape invalida
+        elif self.success:
+            return "WARNING"  # Regenero, pero shape invalida o partida
         else:
             return "FAIL"
 
@@ -308,8 +309,13 @@ class RobustnessTester:
         result.error_message = "; ".join(
             f"{pid}: {msg}" for pid, msg in errors.items())
         result.success = not failures
+        if result.success:
+            topology = self._read_topology()
+            result.split = [(name, self._topology[name][0], counts[0])
+                            for name, counts in topology.items()
+                            if counts[0] != self._topology[name][0]]
         if result.status == "PASS":
-            result.same_topology = self._read_topology() == self._topology
+            result.same_topology = topology == self._topology
             if not result.same_topology:
                 result.lost_features = sorted(
                     self._effective - self._effective_features())

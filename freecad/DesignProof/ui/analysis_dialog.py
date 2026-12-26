@@ -215,6 +215,10 @@ class ResultsDialog(QtWidgets.QDialog):
         if changed:
             notes.append(f"{plural(changed, 'test')} passed with a different "
                          "shape. Check that it is still the part you want.")
+        if summary["split"]:
+            notes.append(f"In {plural(summary['split'], 'test')} the part has a "
+                         "different number of solids: it splits into pieces, "
+                         "or separate pieces join.")
         for text in notes:
             row = QtWidgets.QHBoxLayout()
             dot = QtWidgets.QLabel()
@@ -385,8 +389,11 @@ class ResultsDialog(QtWidgets.QDialog):
                 "Change in volume"))
 
             details = []
-            if r.status == "WARNING":
+            if r.success and not r.shape_valid:
                 details.append("Regenerates, but its geometry has errors")
+            for name, before, now in r.split:
+                details.append(f"{object_label(doc, name)} has "
+                               f"{plural(now, 'solid')} instead of {before}")
             features = dict.fromkeys(name for name, _ in r.failed_features)
             if features:
                 details.append("Fails: " + ", ".join(

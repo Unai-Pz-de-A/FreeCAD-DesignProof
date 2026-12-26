@@ -2,3 +2,5 @@
 # SPDX-FileNotice: Part of the DesignProof addon.
 
 """DesignProof FreeCAD addon package."""
+
+__version__ = "0.1.3"  # The same as in package.xml
