@@ -34,6 +34,8 @@ from FreeCAD import Vector as V  # noqa: E402
 
 from freecad.DesignProof import __version__  # noqa: E402
 from freecad.DesignProof.core import dependency_analyzer as da  # noqa: E402
+from freecad.DesignProof.core.diagnosis import (  # noqa: E402
+    _classify, _rejected, _sketch_fault, find_cause, find_problems)
 from freecad.DesignProof.core.influence import measure_influence  # noqa: E402
 from freecad.DesignProof.core.parameter_detector import (  # noqa: E402
     detect_parameters, readable_name)
@@ -327,6 +329,127 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(split.status, "WARNING")
         self.assertEqual(split.split, [("Body", 1, 2)])
         self.assertEqual(rg.summarize([hole, split])["split"], 1)
+
+    def problems(self, results):
+        return {(p.kind, p.feature): p for p in find_problems(results)}
+
+    def test_fillet_that_does_not_fit(self):
+        pad = self.box()  # 20 x 10 x 5
+        self.feature("Fillet", Base=(pad, ["Edge1"]), Radius=4)
+        self.doc.recompute()
+        params = self.params()
+        nominal = {pid: p.value for pid, p in params.items()}
+        ranges = [ParameterRange("Pad.Length", 2, 8, 3, "mm"),
+                  ParameterRange(f"Sketch.{self.height}", 2, 18, 3, "mm"),
+                  ParameterRange("Fillet.Radius", 2, 40, 3, "mm")]
+        results = run_on_copy(self.doc, generate_variations(
+            ranges, "oat", nominal_values=nominal), params)
+        problem = self.problems(results)["size", "Fillet"]
+        fits = {fit.param_id: fit for fit in problem.fits}
+        self.assertIn("Fillet.Radius", fits)
+        self.assertEqual(len(problem.findings()), len(fits))
+        # El consejo funciona: con ese tamano, la variacion pasa
+        for pid, fit in fits.items():
+            self.assertGreater(fit.largest, 0)
+            values = dict(nominal, **{pid: fit.value})
+            values["Fillet.Radius"] = fit.largest
+            self.assertEqual(
+                run_on_copy(self.doc, [values], params)[0].status, "PASS")
+        self.assertAlmostEqual(self.doc.Fillet.Radius.Value, 4)
+
+    def test_first_cause_is_the_wrong_solid(self):
+        """Si el redondeo falla sobre un solido erroneo, la causa es el solido."""
+        pad = self.box()
+        self.feature("Fillet", Base=(pad, ["Edge1"]), Radius=50)
+        self.doc.recompute()
+        for wrong, expected in (([], ("size", "Fillet")),
+                                (["Pad"], ("invalid", "Pad"))):
+            cause = find_cause(self.doc, [("Fillet", "")], {}, {}, {}, wrong)
+            self.assertEqual((cause.kind, cause.feature), expected)
+
+    def test_redundant_constraints(self):
+        self.box()
+        extra = self.sketch.addConstraint(C('Parallel', 0, 2))
+        self.doc.recompute()
+        result, = self.run_values(f"Sketch.{self.width}", 25)
+        self.assertEqual(result.status, "FAIL")
+        problem = self.problems([result])["redundant", "Sketch"]
+        number = self.sketch.RedundantConstraints[0]
+        self.assertIn(f"Constraint{number} (", problem.advice)
+        self.assertLessEqual(number, extra + 1)
+        self.sketch.delConstraint(number - 1)
+        self.doc.recompute()
+        pid = next(pid for pid, p in self.params().items() if p.value == 20)
+        self.assertEqual(self.run_values(pid, 25)[0].status, "PASS")
+
+    def test_constraint_that_blocks_the_sketch(self):
+        """Un triangulo tan alto como la caja y con la hipotenusa fija."""
+        self.box()
+        other = self.body.newObject("Sketcher::SketchObject", "Other")
+        other.addExternal(self.sketch.Name, "Edge3")  # Lado de arriba, y = 10
+        polygon(other, [(0, 0), (7, 0), (7, 10)])
+        other.addConstraint([C('Vertical', 1), C('PointOnObject', 1, 2, -3)])
+        fixed = other.addConstraint(C('Distance', 2, 12.5))
+        self.feature("Pad", Profile=other, Length=8)
+        self.doc.recompute()
+        self.assertNotIn("Invalid", other.State)
+        params = self.params()
+        nominal = {pid: p.value for pid, p in params.items()}
+        results = run_on_copy(self.doc, generate_variations(
+            [ParameterRange(f"Sketch.{self.height}", 14, 18, 3, "mm")], "oat",
+            nominal_values=nominal), params)
+        failed = [r for r in results if r.status == "FAIL"]
+        self.assertEqual({(r.cause.kind, r.cause.feature) for r in failed},
+                         {("unsolvable", "Other")})
+        blocker, = results.blockers
+        self.assertEqual(blocker.constraint, f"Constraint{fixed + 1} (Distance)")
+        self.assertEqual((blocker.solved, blocker.tried), (len(failed),) * 2)
+        self.assertIn("make reference or delete", self.problems(results)[
+            "unsolvable", "Other"].findings()[0])
+
+    def test_sketch_loses_its_support(self):
+        pad = self.box()
+        sketch = self.body.newObject("Sketcher::SketchObject", "Top")
+        sketch.AttachmentSupport = (pad, ["Face99"])
+        self.doc.recompute()
+        sketch.MapMode = "FlatFace"
+        self.doc.recompute()
+        self.assertIn("Invalid", sketch.State)
+        cause = find_cause(self.doc, [("Top", "")], {}, {}, {})
+        self.assertEqual((cause.kind, cause.feature), ("support", "Top"))
+
+    def test_messages_of_freecad(self):
+        for type_id, message, kind in (
+                ("PartDesign::Revolution", "Could not create face from sketch.\n"
+                 "Intersecting sketch entities in a sketch are not allowed.", "crossing"),
+                ("PartDesign::Pad", "Failed to validate broken face", "crossing"),
+                ("PartDesign::Pad", "SketchBased: No faces found in this direction",
+                 "no_target"),
+                ("PartDesign::Pocket", "SketchBased: Up to face: Failed to extract "
+                 "face", "no_target"),
+                ("PartDesign::Fillet", "Invalid edge link: ;#1:1.Edge1", "lost_edge"),
+                ("PartDesign::Chamfer", "BRep_API: command not done", "size"),
+                ("PartDesign::Loft", "Whatever", "other")):
+            obj = mock.Mock(TypeId=type_id, Name="F")
+            obj.isDerivedFrom.return_value = False
+            self.assertEqual(_classify(obj, message).kind, kind)
+
+    def test_broken_constraints(self):
+        """De origen hay que borrarlas; si no, falta la arista que usan."""
+        self.box()
+        sketch = mock.Mock(Name="Sketch", MalformedConstraints=[2],
+                           Constraints=self.sketch.Constraints)
+        for broken, kind in (({"Sketch"}, "malformed"), ((), "external")):
+            cause = _sketch_fault(sketch, broken)
+            self.assertEqual(cause.kind, kind)
+            self.assertEqual(cause.detail, "Constraint2 (Coincident)")
+
+    def test_rejected_values(self):
+        for value, message, kind in (
+                (14, "ValueError: Zero is not a valid datum", "unsolvable"),
+                (0, "ValueError: Zero is not a valid datum", "not_allowed"),
+                (5, "value not applied (model has 3)", "not_applied")):
+            self.assertEqual(_rejected(message, value), kind)
 
     def test_score_script(self):
         self.box()

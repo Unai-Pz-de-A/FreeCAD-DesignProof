@@ -13,7 +13,10 @@ Uso:
 
 import csv
 import os
+import textwrap
 from datetime import datetime
+
+from .diagnosis import find_problems
 
 
 def rate_robustness(success_rate):
@@ -143,6 +146,12 @@ def summarize(results):
         "failed": failed,
         "success_rate": round(success_rate, 2),
         "rating": rate_robustness(success_rate),
+        "problems": [
+            {"feature": p.feature, "kind": p.kind, "problem": p.title,
+             "advice": p.advice, "tests": len(p.results),
+             "dimensions": {pid: list(v) for pid, v in p.dimensions().items()},
+             "findings": p.findings()}
+            for p in find_problems(results)],
         "split": sum(1 for r in results if r.split),
         "same_topology": sum(1 for r in results if r.same_topology),
         "success_by_level": success_by_level(results),
@@ -183,6 +192,8 @@ def generate_csv(results, params_map, output_path):
         for r in results:
             failed_str = "; ".join(
                 [f"{name}: {detail}" for name, detail in r.failed_features]
+                + ([f"{r.cause.feature}: {r.cause.detail}"]
+                   if r.cause and r.cause.detail else [])
                 + [f"{name}: {before} -> {now} solids"
                    for name, before, now in r.split])
 
@@ -263,20 +274,17 @@ def generate_summary_text(summary, metrics=None):
             lines.append(f"    {pid:25s} {effect:.1f} points")
         lines.append("")
 
-    if summary["lost_features"]:
-        lines.append("  Features that stop changing the part without any error:")
-        for name, count in summary["lost_features"].items():
-            lines.append(f"    {name:25s} {count:4d} variations")
-        lines.append("")
-
-    # Features mas problematicos
-    if summary["feature_fail_count"]:
-        lines.append("  Most failing features:")
-        sorted_feats = sorted(summary["feature_fail_count"].items(),
-                            key=lambda x: x[1], reverse=True)
-        for name, count in sorted_feats[:5]:
-            pct = count / summary["failed"] * 100
-            lines.append(f"    {name:25s} {count:4d} fails ({pct:.0f}%)")
+    if summary["problems"]:
+        lines.append("  What fails and what to do:")
+        for problem in summary["problems"]:
+            lines.append(f"    {problem['feature']}: {problem['problem'].lower()} "
+                         f"({problem['tests']} variations)")
+            for pid, (low, high) in problem["dimensions"].items():
+                lines.append(f"      when {pid} = {low:g}"
+                             + (f" to {high:g}" if high != low else ""))
+            for text in problem["findings"] + [problem["advice"]]:
+                lines.extend(textwrap.wrap(text, 72, initial_indent=" " * 6,
+                                           subsequent_indent=" " * 6))
         lines.append("")
 
     # Parametros mas asociados a fallos

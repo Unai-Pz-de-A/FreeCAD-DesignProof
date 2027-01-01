@@ -43,6 +43,11 @@ The dimensions that cause problems come first, with the range of values that can
 
 ![Results of a test](Resources/screenshots/02_results.png)
 
+### Know what to repair
+What fails first, for which values, and what you can do about it.
+
+![Problems found in a test](Resources/screenshots/07_problems.png)
+
 ### See how much change it withstands
 With all the dimensions changing at once.
 
@@ -67,6 +72,8 @@ Point at one to see it in the model, with the faces that it moves in orange.
 - **Dimension map** -- Which dimensions the design depends on, how they relate to each other and where they are in the model.
 - **One panel** -- Search the dimensions, change them all by the same percentage or set the limits of each one. The settings are saved next to the model and recovered the next time.
 - **Safe ranges** -- How far each dimension can move before something fails, or how much each one affects the success rate.
+- **Causes and advice** -- The first feature that fails, why it fails and how to repair it: fillets that do not fit, lost edges and faces, sketches without a solution, redundant or broken constraints...
+- **Solutions tried on the model** -- The largest fillet or chamfer that works, and the constraint that keeps a sketch from adapting.
 - **Design intent hint** -- Flags variations that regenerate but end up with a different topology.
 - **Results linked to the model** -- Select a dimension or a feature in the results to find it in the 3D view.
 - **Model metrics** -- Features and dependencies, cyclomatic complexity, degree entropy, maximum depth, faces, edges and vertices, and under-constrained sketches.
@@ -119,6 +126,8 @@ What differs from the papers, or does not come from them:
 - **Graph metrics** are not comparable with Table 2 of Aranburu et al., which does not give the formulas for Li entropy and average node connectivity.
 - **Edge names** -- FreeCAD 1.1 can rename the edges of a model during its first recomputes after editing or opening it, which can break a fillet on its own. DesignProof first recomputes the copy until the names are stable, so that this is not blamed on a dimension. Long feature trees need more passes.
 - **Models with errors** -- features that already fail in the original model are listed as a warning and left out of the count. Repair them before trusting the results.
+- **The cause of a failure** is the first feature that fails, not the ones that fail because of it. The advice is a place to start, and a repair can uncover the next problem. In a model that already had errors, the success rate can even go down at first, because FreeCAD did not recompute what came after the error.
+- **Solutions** are looked for when the tests finish, only in *One dimension at a time*. In a large model with many failures they can take almost as long as the tests, and you can stop them without losing the results. They are tried on the copy, never applied to your model, and only tell whether it regenerates: check that the part is still the one you want.
 - **Lost features** -- a variation that passes with a feature that no longer adds or removes material (such as a pocket that misses the part) is flagged with the name of that feature.
 - **Drawings, CAM and FEM** objects use the part but are not part of the model. Their errors do not count.
 - **Impossible combinations** count as failures, as in Aranburu et al. The success rate is best used to compare versions of the same model with the same parameters and ranges.
@@ -131,7 +140,7 @@ What differs from the papers, or does not come from them:
 4. Read the results:
    - **Dimensions** -- The safe range of each dimension or how much it influences the result, depending on the kind of test.
    - **How much it withstands** -- Tests that pass at each level of change (only in *All dimensions at once*).
-   - **Features** -- The features that fail or that stop having any effect.
+   - **Problems** -- What fails, when, and what you can do. Select a row to find the feature in the model.
    - **All tests** -- Each test with its values. By default, only those to review.
 5. Repair the model and click **Test again**.
 

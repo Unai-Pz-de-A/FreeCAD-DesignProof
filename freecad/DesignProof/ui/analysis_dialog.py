@@ -16,6 +16,7 @@ import FreeCADGui as Gui
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.dependency_analyzer import analyze_dependencies
+from ..core.diagnosis import TEXTS, find_problems
 from ..core.parameter_detector import readable_name
 from ..core.recompute_tester import run_on_copy
 from ..core.report_generator import generate_report, summarize
@@ -68,6 +69,7 @@ def run_analysis(doc, ranges, params_map, mode, n_samples, nominal_values,
     progress.setWindowModality(QtCore.Qt.WindowModal)
     progress.setMinimumWidth(420)
     progress.setMinimumDuration(0)
+    progress.setAutoReset(False)  # Stays open while it looks for solutions
     progress.setValue(0)
 
     testers, started, failures = [], [], []
@@ -78,9 +80,18 @@ def run_analysis(doc, ranges, params_map, mode, n_samples, nominal_values,
         if progress.wasCanceled():
             testers[0].cancel()
 
+    def on_diagnose(name):
+        progress.setLabelText(
+            f"Looking for a solution for {object_label(doc, name)}...\n"
+            "You can stop: the results of the tests are already complete.")
+        QtWidgets.QApplication.processEvents()
+        if progress.wasCanceled():
+            testers[0].cancel()
+
     def on_start(tester):
         testers.append(tester)
         tester.on_prepare = on_prepare
+        tester.on_diagnose = on_diagnose
 
     def on_result(index, total, result):
         if not started:
@@ -172,7 +183,7 @@ class ResultsDialog(QtWidgets.QDialog):
 
         self.tabs = QtWidgets.QTabWidget()
         self._add_main_tab()
-        self._add_features_tab(doc)
+        self._add_problems_tab(doc)
         self._add_tests_tab(doc)
         layout.addWidget(self.tabs, 1)
         self._add_buttons(layout, report.get("csv"))
@@ -334,30 +345,50 @@ class ResultsDialog(QtWidgets.QDialog):
                   "between the best and the worst value of each dimension.",
                   self._selectable(widget))
 
-    def _add_features_tab(self, doc):
-        failed, lost = {}, {}
-        for r in self.results:
-            for name in {name for name, _ in r.failed_features}:
-                failed[name] = failed.get(name, 0) + 1
-            for name in r.lost_features:
-                lost[name] = lost.get(name, 0) + 1
-        names = sorted(set(failed) | set(lost),
-                       key=lambda n: (-failed.get(n, 0), -lost.get(n, 0), n))
-        if not names:
+    def _add_problems_tab(self, doc):
+        """What fails, when, and what can be done about it."""
+        problems = find_problems(self.results)
+        if not problems:
             return
-        widget = table(["Feature", "Fails in", "Has no effect in"], 0)
-        widget.setRowCount(len(names))
-        for row, name in enumerate(names):
+
+        def dimension(pid):
+            return ": ".join(self.names[pid][:2])
+
+        widget = table(["Feature", "Problem", "When", "Tests"], 2)
+        widget.setRowCount(len(problems))
+        for row, problem in enumerate(problems):
+            status = problem.results[0].status
             widget.setItem(row, 0, cell(
-                object_label(doc, name), data=name,
-                icon=self.icons["FAIL" if name in failed else "WARNING"]))
-            for column, counts in ((1, failed), (2, lost)):
-                widget.setItem(row, column, cell(
-                    plural(counts[name], "test") if name in counts else "\u2013"))
-        self._tab("Features",
-                  "Select a feature to find it in the model. One that has no "
-                  "effect no longer adds or removes material, such as a pocket "
-                  "that misses the part.", self._selectable(widget))
+                object_label(doc, problem.feature), data=problem.feature,
+                icon=self.icons["WARNING" if status == "PASS" else status]))
+            widget.setItem(row, 1, cell(
+                problem.title, problem.detail))
+            values = []
+            for pid, (low, high) in problem.dimensions().items():
+                span = number(low) if low == high else (
+                    f"{number(low)} to {number(high)}")
+                values.append(f"{dimension(pid)} = {span} {self.names[pid][3]}".strip())
+            widget.setItem(row, 2, cell(
+                ", ".join(values) or "Several dimensions change", "\n".join(values)))
+            widget.setItem(row, 3, cell(f"{len(problem.results):,}"))
+
+        title, advice = heading(""), note("")
+        advice.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+
+        def explain():
+            problem = problems[max(widget.currentRow(), 0)]
+            title.setText(f"{object_label(doc, problem.feature)}: "
+                          f"{problem.title[0].lower()}{problem.title[1:]}")
+            advice.setText(" ".join(
+                problem.findings(dimension) + [problem.advice]).strip())
+
+        explain()
+        widget.itemSelectionChanged.connect(explain)
+        layout = self._tab(
+            "Problems", "Select a problem to find the feature in the model and "
+            "see what you can do.", self._selectable(widget))
+        layout.addWidget(title)
+        layout.addWidget(advice)
 
     def _add_tests_tab(self, doc):
         widget = table(["Result", "Dimension", "Value", "Volume", "Details"], 4)
@@ -394,19 +425,18 @@ class ResultsDialog(QtWidgets.QDialog):
             for name, before, now in r.split:
                 details.append(f"{object_label(doc, name)} has "
                                f"{plural(now, 'solid')} instead of {before}")
-            features = dict.fromkeys(name for name, _ in r.failed_features)
-            if features:
-                details.append("Fails: " + ", ".join(
-                    object_label(doc, name) for name in features))
-            if r.error_message:
+            if r.cause:
+                details.append(f"{object_label(doc, r.cause.feature)}: "
+                               f"{TEXTS[r.cause.kind][0].lower()}")
+            elif r.error_message:
                 details.append(r.error_message)
             if r.lost_features:
                 details.append("No effect: " + ", ".join(
                     object_label(doc, name) for name in r.lost_features))
             if changed:
                 details.append("Different shape")
-            reasons = "\n".join(f"{object_label(doc, name)}: {text}"
-                                for name, text in r.failed_features)
+            reasons = "\n".join(filter(None, [
+                r.cause and r.cause.detail, r.error_message]))
             widget.setItem(row, 4, cell(
                 ". ".join(details), reasons or (SHAPE_HELP if changed else "")))
 

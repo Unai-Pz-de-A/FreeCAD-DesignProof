@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Results: the **Problems** tab replaces Features. For each problem it shows the first feature that fails, the cause, the values that trigger it and what to do.
+- Solutions tried on a copy of the model: the largest fillet or chamfer that works, and the sketch constraint that has to be removed when a sketch has no solution.
+- Sketches with redundant or broken constraints, which make FreeCAD ignore changes in their dimensions, are explained with the constraints to delete.
+- The text and JSON reports include the same problems, and the CSV file the message from FreeCAD.
 - Parts that split into pieces when a dimension changes are reported as Invalid shape, although FreeCAD gives no error.
 - `scripts/designproof_score.py`: test a model without the interface, with the results in JSON.
 - The version is shown in the tooltip of the workbench.

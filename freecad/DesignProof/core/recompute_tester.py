@@ -21,7 +21,10 @@ import os
 import shutil
 import tempfile
 import time
+from collections import namedtuple
 from contextlib import contextmanager
+
+from .diagnosis import SIZE_PROPERTIES, constraint_name, find_cause
 
 # Una pieza que conserva menos de esta fraccion de su volumen (o area)
 # nominal se considera degenerada.
@@ -30,10 +33,27 @@ DEGENERATE_RATIO = 1e-6
 # Regeneraciones seguidas sin progreso antes de dejar de esperar.
 SETTLE_PATIENCE = 3  # Ver RobustnessTester._settle_names
 
+# Intentos para encontrar el mayor tamano que cabe (error de 1/32)
+FIT_STEPS = 5
+
+# Con param_id = value, feature.prop (ahora size) funciona hasta largest
+Fit = namedtuple("Fit", "feature param_id value prop size largest")
+
+# Busqueda de la restriccion que impide adaptarse a un croquis: casos con los
+# que se compara y restricciones a partir de las cuales no se busca.
+BLOCKER_CASES = 4
+BLOCKER_LIMIT = 80
+
+# Sin esa restriccion, el croquis se resuelve y el modelo regenera en `solved`
+# de los `tried` casos que fallaban. spare: el croquis sigue completo sin ella.
+Blocker = namedtuple("Blocker", "feature constraint is_dimension spare solved tried")
+
 # No son piezas: ejes y planos de referencia, y grupos (que repiten en su
 # Shape las piezas que contienen).
 REFERENCE_TYPES = ("App::DatumElement", "Part::Datum",
                    "App::DocumentObjectGroup", "App::Part")
+
+DIMENSIONS = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle")
 
 # Planos, mecanizado y calculo: usan la pieza, pero no son el modelo.
 AUXILIARY_PREFIXES = ("TechDraw::", "Path::", "Fem::")
@@ -43,6 +63,8 @@ class Results(list):
     """Lista de VariationResult, con los errores previos al analisis."""
 
     pre_invalid = ()  # Features que ya fallaban en el modelo original
+    blockers = ()     # [Blocker] de los croquis sin solucion
+    fits = ()         # [Fit] de los redondeos y chaflanes que no caben
 
 
 class VariationResult:
@@ -63,6 +85,8 @@ class VariationResult:
         self.volume_change_pct = 0.0    # Cambio de volumen vs nominal
         self.same_topology = None       # Solo en PASS: mismas caras, aristas...
         self.lost_features = []         # Solo en PASS: dejan de cambiar la pieza
+        self.cause = None               # Solo en FAIL: diagnosis.Cause
+        self.invalid_shapes = []        # Primeras features con geometria erronea
         self.split = []                 # [(pieza, solidos antes, solidos ahora)]
 
     @property
@@ -102,12 +126,14 @@ class RobustnessTester:
             raise RuntimeError("No hay documento activo")
         self.doc = doc
         self.on_prepare = None     # Funcion(pasada) llamada al preparar el modelo
+        self.on_diagnose = None    # Funcion(feature) al buscar soluciones
         self._cancelled = False
         self._pre_invalid = set()  # Features ya invalidos antes de empezar
         self._results = {}         # {nombre: (medida, valor nominal)}
         self._nominal_volume = 0.0
         self._topology = None      # Topologia nominal
         self._auxiliary = auxiliary_objects(doc)
+        self._wrong_before = set()  # Con geometria erronea en el original
         self._effective = set()    # Features que cambian la pieza nominal
 
     def _record_pre_existing_errors(self):
@@ -143,6 +169,15 @@ class RobustnessTester:
             and not (_same(obj.Shape.Volume, obj.BaseFeature.Shape.Volume)
                      and _same(obj.Shape.Area, obj.BaseFeature.Shape.Area))
         }
+
+    def _first_invalid_shapes(self):
+        """Features con geometria erronea que no parten de otra que la tenga."""
+        wrong = {obj.Name: obj for obj in self.doc.Objects
+                 if _shape(obj) is not None and not obj.Shape.isValid()
+                 and obj.Name not in self._auxiliary
+                 and obj.Name not in self._wrong_before}
+        return [name for name, obj in wrong.items()
+                if not any(other.Name in wrong for other in obj.OutListRecursive)]
 
     def _settle_names(self):
         """
@@ -309,7 +344,13 @@ class RobustnessTester:
         result.error_message = "; ".join(
             f"{pid}: {msg}" for pid, msg in errors.items())
         result.success = not failures
+        if failures:
+            result.cause = find_cause(
+                self.doc, failures, errors, params_map, result.values,
+                self._first_invalid_shapes(), self._pre_invalid)
         if result.success:
+            if not result.shape_valid:
+                result.invalid_shapes = self._first_invalid_shapes()
             topology = self._read_topology()
             result.split = [(name, self._topology[name][0], counts[0])
                             for name, counts in topology.items()
@@ -328,6 +369,156 @@ class RobustnessTester:
                 / self._nominal_volume * 100
             )
 
+    def _find_fits(self, results, params_map):
+        """
+        Busca el mayor tamano que admite cada redondeo o chaflan que no cabe,
+        con el valor mas alejado del original que lo hace fallar por cada
+        lado. Solo cuando se varia una cota cada vez.
+
+        Si tampoco cabe uno menor, la causa pasa de "size" a "edges".
+        """
+        nominal = {r.varied_param: None for r in results if r.varied_param}
+        for param_id in nominal:
+            nominal[param_id] = self._read_value(params_map[param_id])
+        groups = {}
+        for r in results:
+            if r.varied_param and r.cause and r.cause.kind == "size":
+                original = nominal[r.varied_param]
+                value = r.values[r.varied_param]
+                groups.setdefault(
+                    (r.cause.feature, r.varied_param, value > original),
+                    []).append(r)
+
+        fits = []
+        for (name, param_id, _), group in groups.items():
+            if not self._go_on(name):
+                break
+            obj = self.doc.getObject(name)
+            prop = SIZE_PROPERTIES.get(obj.TypeId)
+            if prop is None or any(
+                    path.lstrip(".") == prop for path, _ in obj.ExpressionEngine):
+                continue
+            r = max(group, key=lambda r: abs(
+                r.values[param_id] - nominal[param_id]))
+            own = params_map[param_id].id == f"{name}.{prop}"
+            size = float(getattr(obj, prop).Value)
+            low, high = 0.0, r.values[param_id] if own else size
+            for _ in range(FIT_STEPS):
+                middle = (low + high) / 2
+                values = {pid: value for pid, value in r.values.items()
+                          if pid != f"{name}.{prop}"}
+                if self._works(values, params_map,
+                               lambda: setattr(obj, prop, middle)):
+                    low = middle
+                else:
+                    high = middle
+            if low:
+                fits.append(Fit(name, param_id, r.values[param_id], prop, size, low))
+            else:
+                for r in group:
+                    r.cause = r.cause._replace(kind="edges")
+        return fits
+
+    def _find_blockers(self, results, params_map):
+        """
+        Busca, en cada croquis que se queda sin solucion, una restriccion que
+        baste con quitar para que el modelo regenere en mas casos. A igualdad,
+        prefiere las que dejan el croquis completo, y luego las cotas.
+        """
+        groups = {}
+        for r in results:
+            if r.varied_param and r.cause and r.cause.kind == "unsolvable":
+                groups.setdefault(r.cause.feature, []).append(r)
+
+        blockers = []
+        for name, group in groups.items():
+            sketch = self.doc.getObject(name)
+            if sketch.ConstraintCount > BLOCKER_LIMIT:
+                continue
+            # Casos repartidos entre todos los que fallan
+            cases = group[::max(1, len(group) // BLOCKER_CASES)][:BLOCKER_CASES]
+            own = {params_map[r.varied_param].constraint_index for r in group
+                   if params_map[r.varied_param].source_name == name}
+
+            # Primero solo el croquis, que es rapido
+            candidates = [i for i, c in enumerate(sketch.Constraints)
+                          if c.Driving and c.IsActive and i not in own]
+            for r in cases:
+                candidates = [i for i in candidates if self._go_on(name) and
+                              self._solves(sketch, i, r.values, params_map)]
+            spare = {i: self._solves(sketch, i, {}, params_map, complete=True)
+                     for i in candidates}
+            candidates.sort(key=lambda i: (
+                not spare[i], sketch.Constraints[i].Type not in DIMENSIONS))
+
+            # Despues, el modelo completo
+            def passing(index, tests, to_beat=0):
+                """Cuantos pasan. Para en cuanto no puede superar to_beat."""
+                count = 0
+                for done, r in enumerate(tests):
+                    if count + len(tests) - done <= to_beat or not self._go_on(name):
+                        break
+                    count += self._works(
+                        r.values, params_map,
+                        lambda: sketch.setActive(index, False))
+                return count
+
+            best, most = None, 0
+            for i in candidates:
+                count = passing(i, cases, most)
+                if count > most:
+                    best, most = i, count
+                if most == len(cases):
+                    break
+            solved = passing(best, group) if best is not None else 0
+            if solved and not self._cancelled:
+                blockers.append(Blocker(
+                    name, constraint_name(sketch, best + 1),
+                    sketch.Constraints[best].Type in DIMENSIONS,
+                    spare[best], solved, len(group)))
+        return blockers
+
+    def _go_on(self, name):
+        """Avisa de que la busqueda sigue. False si se ha cancelado."""
+        if self.on_diagnose:
+            self.on_diagnose(name)
+        return not self._cancelled
+
+    def _solves(self, sketch, index, values, params_map, complete=False):
+        """
+        True si el croquis tiene solucion sin una restriccion y, con complete,
+        si ademas no le queda nada suelto. Solo calcula lo necesario.
+        """
+        needed = [obj for obj in self.doc.Objects if obj in sketch.OutListRecursive]
+        needed.append(sketch)
+        self.doc.openTransaction("DesignProof")
+        try:
+            sketch.setActive(index, False)
+            errors = self._apply_values(values, params_map)
+            self.doc.recompute(needed)
+            return (not errors and "Invalid" not in sketch.State
+                    and (not complete or sketch.solve() == 0
+                         and sketch.FullyConstrained))
+        except Exception:
+            return False
+        finally:
+            self.doc.abortTransaction()
+            self.doc.recompute(needed)
+
+    def _works(self, values, params_map, change):
+        """True si la variacion regenera despues de hacer un cambio."""
+        self.doc.openTransaction("DesignProof")
+        try:
+            change()
+            errors = self._apply_values(values, params_map)
+            failures, valid = self._check_recompute()[:2]
+            return not errors and not failures and valid
+        except Exception:
+            return False
+        finally:
+            self.doc.abortTransaction()
+            self.doc.recompute()
+
     def cancel(self):
         """Permite cancelar el test desde otro hilo (ej: GUI)."""
         self._cancelled = True
@@ -345,6 +536,9 @@ class RobustnessTester:
         self._results = find_result_objects(self.doc, self._pre_invalid)
         self._topology = self._read_topology()
         self._effective = self._effective_features()
+        self._wrong_before = {
+            obj.Name for obj in self.doc.Objects
+            if _shape(obj) is not None and not obj.Shape.isValid()}
         if not self._results:
             raise ValueError("The model has no solid or surface to check.")
         self._nominal_volume = sum(
@@ -398,6 +592,9 @@ class RobustnessTester:
                 self.doc.abortTransaction()
                 if result.status != "PASS":
                     self.doc.recompute()  # Limpia los estados de error
+            self.doc.recompute()  # Las hojas de calculo lo necesitan
+            results.fits = self._find_fits(results, params_map)
+            results.blockers = self._find_blockers(results, params_map)
         finally:
             self.doc.abortTransaction()
             self.doc.UndoMode = undo_mode
